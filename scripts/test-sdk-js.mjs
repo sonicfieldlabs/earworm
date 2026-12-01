@@ -357,4 +357,14 @@ assert.equal(revisionOf({ auditum: { revision: { revises_akousma_id: parent.akou
 const ids = new Set(Array.from({ length: 50 }, () => newAkousmaId()));
 assert.equal(ids.size, 50);
 
+// Non-finite numbers and negative accuracy/seconds are rejected in location and capture blocks.
+for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+  assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", location: { lat: bad, lon: 0 } }));
+  assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", location: { lat: 0, lon: bad } }));
+  assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", location: { lat: 0, lon: 0, accuracy_m: bad } }));
+  assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", location: { lat: 0, lon: 0, altitude_m: bad } }));
+  assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", capture: { direction: "past", seconds: bad } }));
+}
+assert.throws(() => createAkousma({ audio: { asset_id: "a" }, originatingApp: "t", location: { lat: 0, lon: 0, accuracy_m: -1 } }));
+
 console.log("test: sdk-js client passed (incl. akousma helpers)");

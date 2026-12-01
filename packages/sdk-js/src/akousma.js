@@ -149,11 +149,13 @@ function base32(value, length) {
   return out.reverse().join("");
 }
 
-/** ULID-style sortable id: 48-bit ms timestamp + 80-bit randomness. */
+/** ULID-style sortable id: 48-bit ms timestamp + 80-bit cryptographic randomness. */
 export function newAkousmaId(prefix = "akm") {
+  const bytes = new Uint8Array(10);
+  globalThis.crypto.getRandomValues(bytes);
   let random = 0n;
-  for (let i = 0; i < 5; i += 1) {
-    random = (random << 16n) | BigInt(Math.floor(Math.random() * 0x10000));
+  for (const byte of bytes) {
+    random = (random << 8n) | BigInt(byte);
   }
   return `${prefix}_${base32(BigInt(Date.now()), 10)}${base32(random, 16)}`;
 }
@@ -259,11 +261,17 @@ function locationErrors(location, path) {
     return [`${path}: expected object`];
   }
   const errors = [];
-  if (typeof location.lat !== "number" || location.lat < -90 || location.lat > 90) {
-    errors.push(`${path}.lat: expected number in [-90, 90]`);
+  if (typeof location.lat !== "number" || !Number.isFinite(location.lat) || location.lat < -90 || location.lat > 90) {
+    errors.push(`${path}.lat: expected finite number in [-90, 90]`);
   }
-  if (typeof location.lon !== "number" || location.lon < -180 || location.lon > 180) {
-    errors.push(`${path}.lon: expected number in [-180, 180]`);
+  if (typeof location.lon !== "number" || !Number.isFinite(location.lon) || location.lon < -180 || location.lon > 180) {
+    errors.push(`${path}.lon: expected finite number in [-180, 180]`);
+  }
+  if (location.accuracy_m != null && (typeof location.accuracy_m !== "number" || !Number.isFinite(location.accuracy_m) || location.accuracy_m < 0)) {
+    errors.push(`${path}.accuracy_m: expected finite number >= 0`);
+  }
+  if (location.altitude_m != null && (typeof location.altitude_m !== "number" || !Number.isFinite(location.altitude_m))) {
+    errors.push(`${path}.altitude_m: expected finite number`);
   }
   if (location.source != null && !AKOUSMA_LOCATION_SOURCES.includes(location.source)) {
     errors.push(`${path}.source: expected one of ${AKOUSMA_LOCATION_SOURCES.join(", ")}`);
@@ -279,8 +287,8 @@ function captureErrors(capture, path) {
   if (capture.direction != null && !AKOUSMA_CAPTURE_DIRECTIONS.includes(capture.direction)) {
     errors.push(`${path}.direction: expected one of ${AKOUSMA_CAPTURE_DIRECTIONS.join(", ")}`);
   }
-  if (capture.seconds != null && (typeof capture.seconds !== "number" || capture.seconds < 0)) {
-    errors.push(`${path}.seconds: expected number >= 0`);
+  if (capture.seconds != null && (typeof capture.seconds !== "number" || !Number.isFinite(capture.seconds) || capture.seconds < 0)) {
+    errors.push(`${path}.seconds: expected finite number >= 0`);
   }
   return errors;
 }

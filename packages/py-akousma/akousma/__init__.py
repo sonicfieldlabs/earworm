@@ -17,6 +17,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Iterable
@@ -217,6 +218,13 @@ def _fallback_validation_errors(record: dict[str, Any]) -> list[str]:
     return errors
 
 
+@lru_cache(maxsize=1)
+def _cached_schema_validator():
+    from jsonschema import Draft7Validator
+
+    return Draft7Validator(load_schema())
+
+
 def validation_errors(record: dict[str, Any], *, validate_native=None, resolve_object=None) -> list[str]:
     """Return human-readable validation errors ([] if valid). Uses jsonschema if
     available, else a minimal built-in check of required blocks."""
@@ -233,9 +241,7 @@ def validation_errors(record: dict[str, Any], *, validate_native=None, resolve_o
 
         return next_record_errors(record)
     try:
-        from jsonschema import Draft7Validator
-
-        validator = Draft7Validator(load_schema())
+        validator = _cached_schema_validator()
         return [
             f"{'/'.join(str(p) for p in e.path) or '<root>'}: {e.message}"
             for e in sorted(validator.iter_errors(record), key=lambda e: list(e.path))
@@ -387,19 +393,31 @@ def location(
 ) -> dict[str, Any]:
     """Build a v1.2 location block: where the sound was heard. Optional and
     consent-scoped — attach only when the listener granted it."""
+    if isinstance(lat, bool) or isinstance(lon, bool):
+        raise ValueError("location: lat and lon must be finite numbers")
     lat = float(lat)
     lon = float(lon)
-    if not -90.0 <= lat <= 90.0:
+    if not math.isfinite(lat) or not -90.0 <= lat <= 90.0:
         raise ValueError(f"location: lat must be within [-90, 90], got {lat}")
-    if not -180.0 <= lon <= 180.0:
+    if not math.isfinite(lon) or not -180.0 <= lon <= 180.0:
         raise ValueError(f"location: lon must be within [-180, 180], got {lon}")
     if source is not None and source not in LOCATION_SOURCES:
         raise ValueError(f"location: unknown source {source!r}. Valid sources: {', '.join(LOCATION_SOURCES)}")
     loc: dict[str, Any] = {"lat": lat, "lon": lon}
     if accuracy_m is not None:
-        loc["accuracy_m"] = float(accuracy_m)
+        if isinstance(accuracy_m, bool):
+            raise ValueError("location: accuracy_m must be a finite number >= 0")
+        accuracy_val = float(accuracy_m)
+        if not math.isfinite(accuracy_val) or accuracy_val < 0:
+            raise ValueError(f"location: accuracy_m must be finite and >= 0, got {accuracy_m}")
+        loc["accuracy_m"] = accuracy_val
     if altitude_m is not None:
-        loc["altitude_m"] = float(altitude_m)
+        if isinstance(altitude_m, bool):
+            raise ValueError("location: altitude_m must be a finite number")
+        altitude_val = float(altitude_m)
+        if not math.isfinite(altitude_val):
+            raise ValueError(f"location: altitude_m must be finite, got {altitude_m}")
+        loc["altitude_m"] = altitude_val
     if label:
         loc["label"] = label
     if source:
@@ -427,9 +445,12 @@ def capture(
     if direction:
         cap["direction"] = direction
     if seconds is not None:
-        if float(seconds) < 0:
-            raise ValueError(f"capture: seconds must be >= 0, got {seconds}")
-        cap["seconds"] = float(seconds)
+        if isinstance(seconds, bool):
+            raise ValueError("capture: seconds must be a finite number >= 0")
+        seconds_val = float(seconds)
+        if not math.isfinite(seconds_val) or seconds_val < 0:
+            raise ValueError(f"capture: seconds must be finite and >= 0, got {seconds}")
+        cap["seconds"] = seconds_val
     if trigger:
         cap["trigger"] = trigger
     if armed_at:
@@ -699,6 +720,29 @@ def default_store_path() -> Path:
 class AkousmataStore:
     """SQLite-indexed, content-addressed shared store for akousma records."""
 
+    _REQUIRED_TABLES = frozenset({
+        "akousmata",
+        "lineage_edges",
+        "relation_edges",
+        "listener_type_index",
+        "forgetting_receipts",
+        "run_memories",
+        "circuit_steps",
+    })
+    _REQUIRED_COLUMNS = frozenset({
+        "lat",
+        "lon",
+        "covenant_id",
+        "auditum_contract",
+        "listening_count",
+        "disagreement_count",
+        "honest_absence_count",
+        "route_decision_count",
+        "stop_decision_count",
+        "record_class",
+        "revision_of",
+    })
+
     def __init__(self, root: str | Path | None = None) -> None:
         self.root = (Path(root).expanduser() if root else default_store_path()).resolve()
         self.objects_dir = self.root / "objects"
@@ -706,147 +750,185 @@ class AkousmataStore:
             raise ValueError("The object directory must not be a symlink")
         self.objects_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "index.sqlite"
-        self.conn = sqlite3.connect(self.db_path)
+        self.conn = sqlite3.connect(self.db_path, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        mode_row = self.conn.execute("PRAGMA journal_mode").fetchone()
+        if mode_row is None or str(mode_row[0]).lower() != "wal":
+            self.conn.execute("PRAGMA journal_mode=WAL")
         self._init_db()
 
+    def _schema_ready(self) -> bool:
+        tables = {
+            row[0]
+            for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if not self._REQUIRED_TABLES.issubset(tables):
+            return False
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)").fetchall()}
+        return self._REQUIRED_COLUMNS.issubset(columns)
+
     def _init_db(self) -> None:
-        listener_index_existed = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='listener_type_index'"
-        ).fetchone() is not None
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS akousmata (
-              akousma_id      TEXT PRIMARY KEY,
-              created_at      TEXT NOT NULL,
-              originating_app TEXT,
-              source_type     TEXT,
-              origin          TEXT,
-              content_hash    TEXT,
-              session_id      TEXT,
-              record_class    TEXT NOT NULL DEFAULT 'legacy',
-              revision_of     TEXT,
-              record          TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS lineage_edges (
-              child_id  TEXT NOT NULL,
-              parent_id TEXT NOT NULL,
-              PRIMARY KEY (child_id, parent_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_lineage_parent ON lineage_edges(parent_id);
-            CREATE TABLE IF NOT EXISTS relation_edges (
-              from_id  TEXT NOT NULL,
-              rel_type TEXT NOT NULL,
-              to_id    TEXT NOT NULL,
-              PRIMARY KEY (from_id, rel_type, to_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_relation_to ON relation_edges(to_id);
-            CREATE TABLE IF NOT EXISTS listener_type_index (
-              akousma_id   TEXT NOT NULL,
-              listener_type TEXT NOT NULL,
-              PRIMARY KEY (akousma_id, listener_type)
-            );
-            CREATE INDEX IF NOT EXISTS idx_listener_type ON listener_type_index(listener_type, akousma_id);
-            CREATE INDEX IF NOT EXISTS idx_akousmata_hash ON akousmata(content_hash);
-            CREATE INDEX IF NOT EXISTS idx_akousmata_created ON akousmata(created_at);
-            CREATE TABLE IF NOT EXISTS forgetting_receipts (
-              receipt_id             TEXT PRIMARY KEY,
-              akousma_id             TEXT NOT NULL,
-              created_at             TEXT NOT NULL,
-              actor                  TEXT NOT NULL,
-              reason                 TEXT NOT NULL,
-              receipt                TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_forgetting_akousma ON forgetting_receipts(akousma_id, created_at);
-            CREATE TABLE IF NOT EXISTS run_memories (
-              session_id TEXT PRIMARY KEY,
-              revision   INTEGER NOT NULL,
-              updated_at TEXT NOT NULL,
-              memory     TEXT NOT NULL
-            );
-            """
-        )
-        circuit_index_existed = self.conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='circuit_steps'"
-        ).fetchone() is not None
-        # v0.11 / earworm/listening-circuit/v1: hoist each circuit step so "every move this run
-        # made" and "every move at this source" are indexed questions. Canonical JSON stays as is.
-        self.conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS circuit_steps (
-              akousma_id   TEXT NOT NULL,
-              step_id      TEXT NOT NULL,
-              session_id   TEXT NOT NULL,
-              source_key   TEXT NOT NULL,
-              at           TEXT NOT NULL,
-              move         TEXT NOT NULL,
-              layer        TEXT NOT NULL,
-              depth        INTEGER NOT NULL,
-              status       TEXT NOT NULL,
-              decider_kind TEXT NOT NULL,
-              decider      TEXT NOT NULL,
-              primary_mode TEXT,
-              confidence   TEXT,
-              PRIMARY KEY (akousma_id, step_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_circuit_session ON circuit_steps(session_id, at);
-            CREATE INDEX IF NOT EXISTS idx_circuit_source ON circuit_steps(source_key, at);
-            """
-        )
-        # v0.3: location columns, hoisted from record["location"] so the
-        # listening map never scans JSON. Existing stores migrate in place.
-        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)")}
-        if "lat" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN lat REAL")
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN lon REAL")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_location ON akousmata(lat, lon)")
-        # v0.4: covenant identity, hoisted from record["covenant"]["id"] so
-        # "everything listened under this covenant" is an indexed question.
-        if "covenant_id" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN covenant_id TEXT")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_covenant ON akousmata(covenant_id)")
-        # v0.5 / akousma v1.4: hoist only audit indexes. Full reports stay in
-        # the canonical JSON record, preserving open-record round trips.
-        if "auditum_contract" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN auditum_contract TEXT")
-        if "listening_count" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN listening_count INTEGER NOT NULL DEFAULT 0")
-        if "disagreement_count" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN disagreement_count INTEGER NOT NULL DEFAULT 0")
-        if "honest_absence_count" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN honest_absence_count INTEGER NOT NULL DEFAULT 0")
-        if "route_decision_count" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN route_decision_count INTEGER NOT NULL DEFAULT 0")
-        if "stop_decision_count" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN stop_decision_count INTEGER NOT NULL DEFAULT 0")
-        # v0.7 / akousma v1.6: listener types stay lossless in a normalized
-        # index; record_class is only a coarse navigator facet. Revision
-        # targets are hoisted for chain/head lookups. Existing JSON is never
-        # rewritten during migration.
-        derived_index_changed = not listener_index_existed
-        if "record_class" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN record_class TEXT NOT NULL DEFAULT 'legacy'")
-            derived_index_changed = True
-        if "revision_of" not in columns:
-            self.conn.execute("ALTER TABLE akousmata ADD COLUMN revision_of TEXT")
-            derived_index_changed = True
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_auditum ON akousmata(auditum_contract)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_disagreement ON akousmata(disagreement_count)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_decision ON akousmata(route_decision_count, stop_decision_count)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_record_class ON akousmata(record_class, created_at)")
-        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_revision_of ON akousmata(revision_of)")
-        if not circuit_index_existed:
-            derived_index_changed = True
-        if derived_index_changed:
-            self._reindex_derived_metadata()
-        self.conn.commit()
+        if self._schema_ready():
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._schema_ready():
+                self.conn.rollback()
+                return
+            listener_index_existed = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='listener_type_index'"
+            ).fetchone() is not None
+            circuit_index_existed = self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='circuit_steps'"
+            ).fetchone() is not None
+            for ddl in (
+                """
+                CREATE TABLE IF NOT EXISTS akousmata (
+                  akousma_id      TEXT PRIMARY KEY,
+                  created_at      TEXT NOT NULL,
+                  originating_app TEXT,
+                  source_type     TEXT,
+                  origin          TEXT,
+                  content_hash    TEXT,
+                  session_id      TEXT,
+                  record_class    TEXT NOT NULL DEFAULT 'legacy',
+                  revision_of     TEXT,
+                  record          TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS lineage_edges (
+                  child_id  TEXT NOT NULL,
+                  parent_id TEXT NOT NULL,
+                  PRIMARY KEY (child_id, parent_id)
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_lineage_parent ON lineage_edges(parent_id)",
+                """
+                CREATE TABLE IF NOT EXISTS relation_edges (
+                  from_id  TEXT NOT NULL,
+                  rel_type TEXT NOT NULL,
+                  to_id    TEXT NOT NULL,
+                  PRIMARY KEY (from_id, rel_type, to_id)
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_relation_to ON relation_edges(to_id)",
+                """
+                CREATE TABLE IF NOT EXISTS listener_type_index (
+                  akousma_id   TEXT NOT NULL,
+                  listener_type TEXT NOT NULL,
+                  PRIMARY KEY (akousma_id, listener_type)
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_listener_type ON listener_type_index(listener_type, akousma_id)",
+                "CREATE INDEX IF NOT EXISTS idx_akousmata_hash ON akousmata(content_hash)",
+                "CREATE INDEX IF NOT EXISTS idx_akousmata_created ON akousmata(created_at)",
+                """
+                CREATE TABLE IF NOT EXISTS forgetting_receipts (
+                  receipt_id             TEXT PRIMARY KEY,
+                  akousma_id             TEXT NOT NULL,
+                  created_at             TEXT NOT NULL,
+                  actor                  TEXT NOT NULL,
+                  reason                 TEXT NOT NULL,
+                  receipt                TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_forgetting_akousma ON forgetting_receipts(akousma_id, created_at)",
+                """
+                CREATE TABLE IF NOT EXISTS run_memories (
+                  session_id TEXT PRIMARY KEY,
+                  revision   INTEGER NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  memory     TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS circuit_steps (
+                  akousma_id   TEXT NOT NULL,
+                  step_id      TEXT NOT NULL,
+                  session_id   TEXT NOT NULL,
+                  source_key   TEXT NOT NULL,
+                  at           TEXT NOT NULL,
+                  move         TEXT NOT NULL,
+                  layer        TEXT NOT NULL,
+                  depth        INTEGER NOT NULL,
+                  status       TEXT NOT NULL,
+                  decider_kind TEXT NOT NULL,
+                  decider      TEXT NOT NULL,
+                  primary_mode TEXT,
+                  confidence   TEXT,
+                  PRIMARY KEY (akousma_id, step_id)
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_circuit_session ON circuit_steps(session_id, at)",
+                "CREATE INDEX IF NOT EXISTS idx_circuit_source ON circuit_steps(source_key, at)",
+            ):
+                self.conn.execute(ddl)
+            # v0.3: location columns, hoisted from record["location"] so the
+            # listening map never scans JSON. Existing stores migrate in place.
+            columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)")}
+            if "lat" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN lat REAL")
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN lon REAL")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_location ON akousmata(lat, lon)")
+            # v0.4: covenant identity, hoisted from record["covenant"]["id"] so
+            # "everything listened under this covenant" is an indexed question.
+            if "covenant_id" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN covenant_id TEXT")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_covenant ON akousmata(covenant_id)")
+            # v0.5 / akousma v1.4: hoist only audit indexes. Full reports stay in
+            # the canonical JSON record, preserving open-record round trips.
+            if "auditum_contract" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN auditum_contract TEXT")
+            if "listening_count" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN listening_count INTEGER NOT NULL DEFAULT 0")
+            if "disagreement_count" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN disagreement_count INTEGER NOT NULL DEFAULT 0")
+            if "honest_absence_count" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN honest_absence_count INTEGER NOT NULL DEFAULT 0")
+            if "route_decision_count" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN route_decision_count INTEGER NOT NULL DEFAULT 0")
+            if "stop_decision_count" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN stop_decision_count INTEGER NOT NULL DEFAULT 0")
+            # v0.7 / akousma v1.6: listener types stay lossless in a normalized
+            # index; record_class is only a coarse navigator facet. Revision
+            # targets are hoisted for chain/head lookups. Existing JSON is never
+            # rewritten during migration.
+            derived_index_changed = not listener_index_existed
+            if "record_class" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN record_class TEXT NOT NULL DEFAULT 'legacy'")
+                derived_index_changed = True
+            if "revision_of" not in columns:
+                self.conn.execute("ALTER TABLE akousmata ADD COLUMN revision_of TEXT")
+                derived_index_changed = True
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_auditum ON akousmata(auditum_contract)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_disagreement ON akousmata(disagreement_count)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_decision ON akousmata(route_decision_count, stop_decision_count)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_record_class ON akousmata(record_class, created_at)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_akousmata_revision_of ON akousmata(revision_of)")
+            if not circuit_index_existed:
+                derived_index_changed = True
+            if derived_index_changed:
+                self._reindex_derived_metadata()
+            self.conn.commit()
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            raise
 
     @staticmethod
     def _latlon(record: dict[str, Any]) -> tuple[float | None, float | None]:
         loc = record.get("location") or {}
         lat, lon = loc.get("lat"), loc.get("lon")
-        if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
+        if (
+            isinstance(lat, (int, float))
+            and not isinstance(lat, bool)
+            and isinstance(lon, (int, float))
+            and not isinstance(lon, bool)
+            and math.isfinite(lat)
+            and math.isfinite(lon)
+        ):
             return float(lat), float(lon)
         return None, None
 
@@ -999,11 +1081,11 @@ class AkousmataStore:
             raise ValueError("Object extension must be 1–16 lowercase ASCII letters or digits")
         digest = sha256(data).hexdigest()
         uri = f"akousmata://objects/{digest}.{ext}"
-        dest = self.resolve_uri(uri)
+        dest = self.resolve_uri(uri, verify=True)
         if dest is None:
             raise ValueError("Object path or existing content is invalid")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if self.resolve_uri(uri) != dest:
+        if self.resolve_uri(uri, verify=False) != dest:
             raise ValueError("Object path changed")
         if dest.exists():
             return uri  # resolve_uri already verified the existing bytes.
@@ -1023,12 +1105,12 @@ class AkousmataStore:
                 if actual.hexdigest() != digest:
                     raise OSError("Staged audio content differs from its identity")
                 os.fsync(output.fileno())
-            if self.resolve_uri(uri) != dest:
+            if self.resolve_uri(uri, verify=False) != dest:
                 raise ValueError("Object path changed")
             try:
                 os.link(staged, dest)
             except FileExistsError:
-                if self.resolve_uri(uri) != dest:
+                if self.resolve_uri(uri, verify=True) != dest:
                     raise ValueError("Existing object content differs from its identity")
             if os.name != "nt":
                 directory_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -1041,14 +1123,15 @@ class AkousmataStore:
                 staged.unlink(missing_ok=True)
         return uri
 
-    def resolve_uri(self, uri: str, *, content_hash: str | None = None) -> Path | None:
+    def resolve_uri(self, uri: str, *, content_hash: str | None = None, verify: bool = True) -> Path | None:
         """Resolve a canonical sharded object, refusing unsafe or changed bytes.
 
         The operator-selected store root is canonicalized when opened. Symlinks
         anywhere below it are refused, including aliases into the same store.
         A valid missing object still returns its expected path for compatibility.
-        This Path API is not a sandbox against concurrent same-user filesystem
-        replacement between resolution and a caller's later open/unlink.
+        Pass ``verify=False`` on high-frequency read paths (such as HTTP byte-range
+        streaming) to keep path/symlink containment checks without re-hashing the
+        entire file on every slice.
         """
         if not isinstance(uri, str):
             return None
@@ -1070,12 +1153,13 @@ class AkousmataStore:
             if path.exists():
                 if not path.is_file():
                     return None
-                actual = sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        actual.update(chunk)
-                if actual.hexdigest() != digest:
-                    return None
+                if verify:
+                    actual = sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            actual.update(chunk)
+                    if actual.hexdigest() != digest:
+                        return None
             return path
         except (OSError, RuntimeError, ValueError):
             return None
@@ -1108,83 +1192,93 @@ class AkousmataStore:
         if errors:
             raise ValueError("invalid akousma:\n" + "\n".join(errors))
         rid = record["akousma_id"]
-        if self.forgotten(rid) is not None:
-            raise ValueError(f"akousma {rid!r} has a forgetting receipt and cannot be silently resurrected")
         revision = record.get("auditum", {}).get("revision") if isinstance(record.get("auditum"), dict) else None
         revision_target = revision_of(record)
-        if isinstance(revision, dict):
-            target = revision_target
-            if target == rid:
-                raise ValueError("an auditum revision must use a fresh akousma_id, not revise itself")
-            if not isinstance(target, str) or self.get(target) is None:
-                raise ValueError(f"auditum revision target {target!r} is not present in this store")
-        if isinstance(extensions, dict) and "earworm_transformation_graph" in extensions:
-            from .transformation_graph import transformation_graph_errors
-            from .graph_records import graph_revision_errors
-            if record.get("schema_version") not in {"1.7.0", "1.8.0"}:
-                raise ValueError("Graph persistence requires the opt-in 1.7 record contract")
-            graph_errors = transformation_graph_errors(extensions["earworm_transformation_graph"],
-                validate_masa=validate_masa, lineage_directions=lineage_directions)
-            if revision_target:
-                graph_errors.extend(graph_revision_errors(record, self.get(revision_target)))
-            if graph_errors:
-                raise ValueError("invalid transformation graph: " + "; ".join(graph_errors))
-        existing = self.get(rid)
+        if isinstance(revision, dict) and revision_target == rid:
+            raise ValueError("an auditum revision must use a fresh akousma_id, not revise itself")
         from .record_evolution import _same_json
-        if existing is not None and not _same_json(self._protected_account(existing), self._protected_account(record)):
-            raise ValueError(
-                f"akousma {rid!r} has an existing listening account; create a new record with auditum.revision instead of overwriting it"
-            )
         lat, lon = self._latlon(record)
         auditum_contract, listening_count, disagreement_count, honest_absence_count, route_decision_count, stop_decision_count = self._auditum_index(record)
         types = listener_types(record)
         derived_class = record_class(record)
-        self.conn.execute(
-            """INSERT OR REPLACE INTO akousmata
-               (akousma_id, created_at, originating_app, source_type, origin,
-                content_hash, session_id, lat, lon, covenant_id, auditum_contract,
-                listening_count, disagreement_count, honest_absence_count,
-                route_decision_count, stop_decision_count, record_class,
-                revision_of, record)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                rid,
-                record["created_at"],
-                record["provenance"].get("originating_app"),
-                record["provenance"].get("source_type"),
-                record["provenance"].get("origin"),
-                record.get("audio", {}).get("content_hash"),
-                record.get("session_id"),
-                lat,
-                lon,
-                self._covenant_id(record),
-                auditum_contract,
-                listening_count,
-                disagreement_count,
-                honest_absence_count,
-                route_decision_count,
-                stop_decision_count,
-                derived_class,
-                revision_target,
-                json.dumps(record),
-            ),
-        )
-        self._replace_listener_type_index(rid, types)
-        self._replace_circuit_index(rid, record)
-        self.conn.execute("DELETE FROM lineage_edges WHERE child_id=?", (rid,))
-        for parent in record.get("lineage", {}).get("parent_akousma_ids", []):
+        owns_tx = bool(commit and not self.conn.in_transaction)
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.forgotten(rid) is not None:
+                raise ValueError(f"akousma {rid!r} has a forgetting receipt and cannot be silently resurrected")
+            if isinstance(revision, dict):
+                target = revision_target
+                if not isinstance(target, str) or self.get(target) is None:
+                    raise ValueError(f"auditum revision target {target!r} is not present in this store")
+            if isinstance(extensions, dict) and "earworm_transformation_graph" in extensions:
+                from .transformation_graph import transformation_graph_errors
+                from .graph_records import graph_revision_errors
+                if record.get("schema_version") not in {"1.7.0", "1.8.0"}:
+                    raise ValueError("Graph persistence requires the opt-in 1.7 record contract")
+                graph_errors = transformation_graph_errors(extensions["earworm_transformation_graph"],
+                    validate_masa=validate_masa, lineage_directions=lineage_directions)
+                if revision_target:
+                    graph_errors.extend(graph_revision_errors(record, self.get(revision_target)))
+                if graph_errors:
+                    raise ValueError("invalid transformation graph: " + "; ".join(graph_errors))
+            existing = self.get(rid)
+            if existing is not None and not _same_json(self._protected_account(existing), self._protected_account(record)):
+                raise ValueError(
+                    f"akousma {rid!r} has an existing listening account; create a new record with auditum.revision instead of overwriting it"
+                )
             self.conn.execute(
-                "INSERT OR IGNORE INTO lineage_edges (child_id, parent_id) VALUES (?,?)",
-                (rid, parent),
+                """INSERT OR REPLACE INTO akousmata
+                   (akousma_id, created_at, originating_app, source_type, origin,
+                    content_hash, session_id, lat, lon, covenant_id, auditum_contract,
+                    listening_count, disagreement_count, honest_absence_count,
+                    route_decision_count, stop_decision_count, record_class,
+                    revision_of, record)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    rid,
+                    record["created_at"],
+                    record["provenance"].get("originating_app"),
+                    record["provenance"].get("source_type"),
+                    record["provenance"].get("origin"),
+                    record.get("audio", {}).get("content_hash"),
+                    record.get("session_id"),
+                    lat,
+                    lon,
+                    self._covenant_id(record),
+                    auditum_contract,
+                    listening_count,
+                    disagreement_count,
+                    honest_absence_count,
+                    route_decision_count,
+                    stop_decision_count,
+                    derived_class,
+                    revision_target,
+                    json.dumps(record),
+                ),
             )
-        self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (rid,))
-        for rel in record.get("lineage", {}).get("relations", []) or []:
-            self.conn.execute(
-                "INSERT OR IGNORE INTO relation_edges (from_id, rel_type, to_id) VALUES (?,?,?)",
-                (rid, rel.get("type", "other"), rel.get("target_akousma_id", "")),
-            )
-        if commit:
-            self.conn.commit()
+            self._replace_listener_type_index(rid, types)
+            self._replace_circuit_index(rid, record)
+            self.conn.execute("DELETE FROM lineage_edges WHERE child_id=?", (rid,))
+            for parent in record.get("lineage", {}).get("parent_akousma_ids", []):
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO lineage_edges (child_id, parent_id) VALUES (?,?)",
+                    (rid, parent),
+                )
+            self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (rid,))
+            for rel in record.get("lineage", {}).get("relations", []) or []:
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO relation_edges (from_id, rel_type, to_id) VALUES (?,?,?)",
+                    (rid, rel.get("type", "other"), rel.get("target_akousma_id", "")),
+                )
+            if owns_tx:
+                self.conn.commit()
+            elif commit:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
         return rid
 
     def get(self, akousma_id: str) -> dict[str, Any] | None:
@@ -1214,6 +1308,7 @@ class AkousmataStore:
         listener_type: str | None = None,
         record_class: str | None = None,
         revision_of: str | None = None,
+        exclude_record_kind: str | None = None,
         limit: int = 100,
         offset: int = 0,
         oldest_first: bool = False,
@@ -1239,10 +1334,10 @@ class AkousmataStore:
             clauses.append("created_at<=?")
             args.append(until)
         if tag is not None:
-            # tags live inside the record JSON; the quoted-string LIKE is a
-            # superset pre-filter, exact tag membership is enforced post-query
-            clauses.append("record LIKE ?")
-            args.append(f'%{json.dumps(tag)}%')
+            # Exact SQL-side tag membership via JSON1 so LIMIT/OFFSET pagination is accurate
+            # and LIKE wildcards (%, _) in tag names stay literal.
+            clauses.append("EXISTS (SELECT 1 FROM json_each(akousmata.record, '$.tags') AS je WHERE je.value=?)")
+            args.append(tag)
         if text is not None:
             clauses.append("record LIKE ?")
             args.append(f"%{text}%")
@@ -1278,6 +1373,9 @@ class AkousmataStore:
             args.append(listener_type)
         if record_class is not None and record_class not in RECORD_CLASSES:
             raise ValueError(f"query: record_class must be one of {', '.join(RECORD_CLASSES)}")
+        if exclude_record_kind is not None:
+            clauses.append("COALESCE(json_extract(akousmata.record, '$.record_kind'), '') <> ?")
+            args.append(exclude_record_kind)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         if offset < 0:
             raise ValueError("query: offset must be nonnegative")
@@ -1287,10 +1385,7 @@ class AkousmataStore:
         rows = self.conn.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             f"SELECT record FROM akousmata {where} ORDER BY created_at {direction}, akousma_id {direction} LIMIT ? OFFSET ?", args
         ).fetchall()
-        records = [json.loads(r["record"]) for r in rows]
-        if tag is not None:
-            records = [record for record in records if tag in (record.get("tags") or [])]
-        return records
+        return [json.loads(r["record"]) for r in rows]
 
     def find_by_hash(self, content_hash: str) -> list[dict[str, Any]]:
         """All records carrying this audio content hash (dedupe / recurrence lookup)."""
@@ -1559,57 +1654,72 @@ class AkousmataStore:
         forgotten record are kept: absence is information, and ``verify()``
         reports them as dangling rather than erasing the trace. The receipt
         retains no summary, tags, location, audio URI, or forgotten content."""
-        record = self.get(akousma_id)
-        if record is None:
-            return None
-        audio_deleted = False
-        shared_audio_preserved = False
-        if delete_audio:
-            content_hash = str(record.get("audio", {}).get("content_hash") or "")
-            uri = str(record.get("audio", {}).get("uri") or "")
-            others = [
-                r for r in self.conn.execute(
-                    "SELECT akousma_id FROM akousmata WHERE "
-                    "(content_hash=? OR json_extract(record, '$.audio.uri')=?) AND akousma_id<>?",
-                    (content_hash, uri, akousma_id),
-                ).fetchall()
-            ] if content_hash else [True]
-            if uri.startswith("akousmata://objects/") and not others:
-                path = self.resolve_uri(uri, content_hash=content_hash)
-                if path is not None and path.exists():
-                    path.unlink()
-                    audio_deleted = True
-            elif uri.startswith("akousmata://objects/") and bool(others):
-                shared_audio_preserved = True
-        receipt = {
-            "receipt_id": new_id("fgt"),
-            "contract": FORGETTING_RECEIPT_CONTRACT,
-            "akousma_id": akousma_id,
-            "created_at": _utc_now(),
-            "actor": actor,
-            "reason": reason,
-            "record_deleted": True,
-            "audio_deletion_requested": bool(delete_audio),
-            "audio_deleted": audio_deleted,
-            "shared_audio_preserved": shared_audio_preserved,
-            "recovery": (
-                "The record and its unshared local audio are not recoverable from this store."
-                if audio_deleted
-                else "The record is not recoverable from this store; a shared audio object remains but is not reattached automatically."
-                if shared_audio_preserved
-                else "The record is not recoverable from this store."
-            ),
-        }
-        self.conn.execute(
-            "INSERT INTO forgetting_receipts (receipt_id, akousma_id, created_at, actor, reason, receipt) VALUES (?,?,?,?,?,?)",
-            (receipt["receipt_id"], akousma_id, receipt["created_at"], actor, reason, json.dumps(receipt)),
-        )
-        self.conn.execute("DELETE FROM akousmata WHERE akousma_id=?", (akousma_id,))
-        self.conn.execute("DELETE FROM lineage_edges WHERE child_id=?", (akousma_id,))
-        self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (akousma_id,))
-        self.conn.execute("DELETE FROM listener_type_index WHERE akousma_id=?", (akousma_id,))
-        self.conn.execute("DELETE FROM circuit_steps WHERE akousma_id=?", (akousma_id,))
-        self.conn.commit()
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        unlink_path: Path | None = None
+        try:
+            record = self.get(akousma_id)
+            if record is None:
+                if owns_tx and self.conn.in_transaction:
+                    self.conn.rollback()
+                return None
+            audio_deleted = False
+            shared_audio_preserved = False
+            if delete_audio:
+                content_hash = str(record.get("audio", {}).get("content_hash") or "")
+                uri = str(record.get("audio", {}).get("uri") or "")
+                others = [
+                    r for r in self.conn.execute(
+                        "SELECT akousma_id FROM akousmata WHERE "
+                        "(content_hash=? OR json_extract(record, '$.audio.uri')=?) AND akousma_id<>?",
+                        (content_hash, uri, akousma_id),
+                    ).fetchall()
+                ] if content_hash else [True]
+                if uri.startswith("akousmata://objects/") and not others:
+                    path = self.resolve_uri(uri, content_hash=content_hash)
+                    if path is not None and path.exists():
+                        unlink_path = path
+                        audio_deleted = True
+                elif uri.startswith("akousmata://objects/") and bool(others):
+                    shared_audio_preserved = True
+            receipt = {
+                "receipt_id": new_id("fgt"),
+                "contract": FORGETTING_RECEIPT_CONTRACT,
+                "akousma_id": akousma_id,
+                "created_at": _utc_now(),
+                "actor": actor,
+                "reason": reason,
+                "record_deleted": True,
+                "audio_deletion_requested": bool(delete_audio),
+                "audio_deleted": audio_deleted,
+                "shared_audio_preserved": shared_audio_preserved,
+                "recovery": (
+                    "The record and its unshared local audio are not recoverable from this store."
+                    if audio_deleted
+                    else "The record is not recoverable from this store; a shared audio object remains but is not reattached automatically."
+                    if shared_audio_preserved
+                    else "The record is not recoverable from this store."
+                ),
+            }
+            self.conn.execute(
+                "INSERT INTO forgetting_receipts (receipt_id, akousma_id, created_at, actor, reason, receipt) VALUES (?,?,?,?,?,?)",
+                (receipt["receipt_id"], akousma_id, receipt["created_at"], actor, reason, json.dumps(receipt)),
+            )
+            self.conn.execute("DELETE FROM akousmata WHERE akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM lineage_edges WHERE child_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM listener_type_index WHERE akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM circuit_steps WHERE akousma_id=?", (akousma_id,))
+            self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        # Unlink strictly after the SQLite transaction commits so a failed commit never
+        # destroys the local audio object while leaving the record intact.
+        if unlink_path is not None:
+            unlink_path.unlink(missing_ok=True)
         return receipt
 
     def forget(
@@ -1741,17 +1851,25 @@ class AkousmataStore:
         if errors:
             raise ValueError("invalid run memory: " + "; ".join(errors))
         session_id = memory["session_id"]
-        row = self.conn.execute("SELECT revision FROM run_memories WHERE session_id=?", (session_id,)).fetchone()
-        current = None if row is None else int(row["revision"])
-        if current != expected_revision:
-            raise ValueError(f"run memory {session_id!r} is at revision {current}, not {expected_revision}")
-        if expected_revision is not None and memory["revision"] <= expected_revision:
-            raise ValueError("a stored run memory only moves forward")
-        self.conn.execute(
-            "INSERT OR REPLACE INTO run_memories (session_id, revision, updated_at, memory) VALUES (?,?,?,?)",
-            (session_id, memory["revision"], memory["updated_at"], json.dumps(memory, sort_keys=True)),
-        )
-        self.conn.commit()
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.conn.execute("SELECT revision FROM run_memories WHERE session_id=?", (session_id,)).fetchone()
+            current = None if row is None else int(row["revision"])
+            if current != expected_revision:
+                raise ValueError(f"run memory {session_id!r} is at revision {current}, not {expected_revision}")
+            if expected_revision is not None and memory["revision"] <= expected_revision:
+                raise ValueError("a stored run memory only moves forward")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO run_memories (session_id, revision, updated_at, memory) VALUES (?,?,?,?)",
+                (session_id, memory["revision"], memory["updated_at"], json.dumps(memory, sort_keys=True)),
+            )
+            self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
         return memory
 
     def run_memory(self, session_id: str) -> dict[str, Any] | None:
