@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.1 (py-akousma 0.11.1) — 2026-12-01
+
+- SQLite concurrency and durability hardening in `AkousmataStore`
+  (`py-akousma` 0.11.1): set `PRAGMA busy_timeout=5000`, skip redundant DDL on
+  already-migrated stores, wrap `_init_db()`, `put()`, `put_run_memory()` CAS,
+  and `forget_with_receipt()` in `BEGIN IMMEDIATE` transactions, and unlink
+  audio files strictly after the forgetting transaction commits.
+- Exact SQL-side tag filtering via `json_each(akousmata.record, '$.tags')` in
+  `AkousmataStore.query(tag=..., limit=..., offset=...)` so pagination offsets
+  are exact and SQL LIKE wildcards (`%`, `_`) in tag names stay literal.
+- Hot-path optimizations: cache the legacy `Draft7Validator` at module level,
+  avoid redundant full-file re-hashes during `put_audio()`, and add optional
+  `verify=False` on `resolve_uri()` for high-frequency byte-range reads while
+  preserving path and symlink containment checks.
+- Validation and SDK parity: reject `NaN`/`Inf` (and negative `accuracy_m` /
+  `seconds`) in Python and JavaScript `location`/`capture` helpers; use
+  `crypto.getRandomValues` in JS `newAkousmaId()`; support schema `1.9.0` in
+  both Python and JS `auditum_view` / `auditumView`; write `heavy_lease` holder
+  metadata atomically to a sibling file via `os.replace`; align
+  `earworm-sdk-python` package version (`0.9.1`).
+
 ## 0.9.0 (py-akousma 0.11.0) — 2026-11-04
 
 - Listening circuits and run memory (py-akousma 0.11.0, JavaScript packages

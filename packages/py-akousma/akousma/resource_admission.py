@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
 
@@ -33,6 +34,36 @@ def _open_lock():
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory / "heavy.lock", os.O_RDWR | os.O_CREAT, 0o600)
     return os.fdopen(fd, "r+")
+
+
+def _holder_path():
+    return resource_directory() / "heavy.holder.json"
+
+
+def _write_holder(payload: dict) -> None:
+    path = _holder_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".heavy-holder-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _clear_holder() -> None:
+    try:
+        _holder_path().unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 @contextmanager
@@ -64,25 +95,19 @@ def heavy_lease(owner, capability, *, timeout=900, checkpoint=None):
         try:
             if checkpoint:
                 checkpoint()
-            stream.seek(0)
-            stream.truncate()
-            json.dump(
+            _write_holder(
                 {
                     "owner": owner,
                     "capability": capability,
                     "pid": os.getpid(),
                     "started_at": time.time(),
-                },
-                stream,
+                }
             )
-            stream.flush()
             _local.identity = identity
             yield
         finally:
             _local.identity = None
-            stream.seek(0)
-            stream.truncate()
-            stream.flush()
+            _clear_holder()
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
@@ -96,10 +121,14 @@ def admission_status():
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            holder = None
             try:
-                holder = json.loads(stream.read(4096))
+                holder = json.loads(_holder_path().read_text(encoding="utf-8"))
             except (ValueError, OSError):
-                holder = None
+                try:
+                    holder = json.loads(stream.read(4096))
+                except (ValueError, OSError):
+                    holder = None
             return {
                 "capacity": 1,
                 "busy": True,

@@ -41,3 +41,25 @@ assert(schemaErrors(validateView, leaked).length > 0);
 // Legacy extensions remain opaque even when they use an unreleased extension name.
 const legacy = structuredClone(f.record); legacy.extensions.earworm_generation_decision = 'opaque legacy data';
 assert.deepEqual(auditumView(legacy.akousma_id, { ...options, readRecord: id => id === legacy.akousma_id ? legacy : options.readRecord(id) }), f.expected);
+
+// Schema 1.9.0 records are supported by auditumView.
+const rec19 = {
+  akousma_id: 'akm_01JTEST1900000000000000000',
+  schema_version: '1.9.0',
+  created_at: '2026-12-01T12:00:00Z',
+  provenance: { source_type: 'recorded', origin: 'file', originating_app: 'earworm-test', created_at: '2026-12-01T12:00:00Z' },
+  audio: { asset_id: 'asset-19' },
+  listening: {},
+  lineage: { parent_akousma_ids: ['ak_missing'] },
+  tags: [],
+  annotations: {},
+  extensions: {}
+};
+const view19 = auditumView(rec19.akousma_id, {
+  supported_contracts,
+  canRead: () => true,
+  readRecord: id => (id === rec19.akousma_id ? rec19 : null),
+  readReceipt: () => null
+});
+assert.equal(view19.state, 'available');
+assert.deepEqual(view19.references, [{ record_ref: 'ak_missing', state: 'unavailable' }]);
