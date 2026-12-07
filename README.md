@@ -5,7 +5,7 @@ agentic signal chains. It keeps audio events, intent, generation metadata,
 analysis, user edits, agent actions, modulation, provenance, retention, and
 render history in one queryable context chain.
 
-Current version: JavaScript `0.9.1` and Python `akousma` `0.11.1` (see
+Current version: JavaScript `0.9.1` and Python `akousma` `0.11.2` (see
 [CHANGELOG.md](CHANGELOG.md) for release history). Supports listening circuits
 and run memory (`earworm/listening-circuit/v1`, `earworm/run-memory/v1`,
 [spec](spec/listening-circuit.md)) and opt-in Akousma 1.9 representation
@@ -17,8 +17,8 @@ contracts and custody; producer defaults remain schema `1.6`.
 | --- | --- | --- |
 | `@earworm/core` | 0.9.1 | Canonical TypeScript event/session and representation types, schemas, event stores, state reconstruction, context queries, and consent-gated manifest export. |
 | `@earworm/sdk-js` | 0.9.1 | JavaScript client, existing akousma helpers, opt-in representation, output, lineage and byte-admission validators, and listening circuits with run memory. |
-| `akousma` | 0.11.1 | Python reference store with SQLite WAL concurrency, atomic audio publication, existing 1.7/1.8 admission, opt-in representation/1.9 validation, opt-in `RepresentationStore` custody, and listening circuits with run memory (`akousma.listening_circuit`). |
-| `earworm-sdk-python` | 0.7.0 | Read-only Python helpers for Earworm fixtures and sessions. |
+| `akousma` | 0.11.2 | Python reference store with SQLite WAL concurrency, atomic audio publication, existing 1.7/1.8 admission, opt-in representation/1.9 validation, opt-in `RepresentationStore` custody, and listening circuits with run memory (`akousma.listening_circuit`). |
+| `earworm-sdk-python` | 0.9.1 | Read-only Python helpers for Earworm fixtures and sessions. |
 
 ## Protocol capabilities
 
