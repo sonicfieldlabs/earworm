@@ -1,5 +1,13 @@
 # Changelog
 
+## py-akousma 0.11.2 — 2026-12-07
+
+- `AkousmataStore` waits up to 30 seconds for a busy SQLite database
+  (`PRAGMA busy_timeout=30000`, was 5000), matching the connection timeout, so
+  a writer that holds the store briefly no longer fails a concurrent reader or
+  writer with `database is locked`. Unit-tested; not runtime-qualified. The
+  JavaScript packages are unchanged at 0.9.1.
+
 ## 0.9.1 (py-akousma 0.11.1) — 2026-12-01
 
 - SQLite concurrency and durability hardening in `AkousmataStore`
