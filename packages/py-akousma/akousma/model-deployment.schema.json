@@ -20,7 +20,10 @@
   ],
   "properties": {
     "contract": {
-      "const": "earworm/model-deployment/v1"
+      "enum": [
+        "earworm/model-deployment/v1",
+        "earworm/model-deployment/v2"
+      ]
     },
     "id": {
       "type": "string",
@@ -102,7 +105,132 @@
         "null"
       ],
       "exclusiveMinimum": 0
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "category",
+        "repo_or_package",
+        "backend",
+        "runtime_backend",
+        "worker_env",
+        "license",
+        "license_url",
+        "license_conditions",
+        "commercial_ok",
+        "gated_hf",
+        "min_ram_gb",
+        "est_ram_gb",
+        "measured_host",
+        "sample_rate_hz",
+        "channels",
+        "modalities"
+      ],
+      "properties": {
+        "category": {
+          "enum": [
+            "understanding",
+            "embedding",
+            "judge",
+            "processing",
+            "generation",
+            "latent_codec"
+          ]
+        },
+        "repo_or_package": {
+          "type": "string",
+          "minLength": 1
+        },
+        "backend": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runtime_backend": {
+          "enum": [
+            "mlx",
+            "mps",
+            "cuda",
+            "cpu",
+            "onnx",
+            "tf"
+          ]
+        },
+        "worker_env": {
+          "type": "string",
+          "minLength": 1
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1
+        },
+        "license_url": {
+          "type": "string",
+          "pattern": "^https://"
+        },
+        "license_conditions": {
+          "type": "string"
+        },
+        "commercial_ok": {
+          "type": "boolean"
+        },
+        "gated_hf": {
+          "type": "boolean"
+        },
+        "min_ram_gb": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "est_ram_gb": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "measured_host": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sample_rate_hz": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "channels": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "modalities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      }
     }
   },
-  "$id": "https://sonicfield.org/earworm/model-deployment.schema.json"
+  "$id": "https://sonicfield.org/earworm/model-deployment.schema.json",
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "contract": {
+            "const": "earworm/model-deployment/v2"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "profile"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "profile"
+          ]
+        }
+      }
+    }
+  ]
 }

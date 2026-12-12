@@ -117,6 +117,8 @@ def last_wait_seconds():
 
 
 def admission_status():
+    from .residency import resident_status
+    resident = resident_status()
     with _open_lock() as stream:
         try:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,6 +132,7 @@ def admission_status():
                 except (ValueError, OSError):
                     holder = None
             return {
+                "residency": resident,
                 "capacity": 1,
                 "busy": True,
                 "holder": holder,
@@ -137,6 +140,7 @@ def admission_status():
             }
         fcntl.flock(stream, fcntl.LOCK_UN)
         return {
+            "residency": resident,
             "capacity": 1,
             "busy": False,
             "holder": None,

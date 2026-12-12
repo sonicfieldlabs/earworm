@@ -5,10 +5,16 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from functools import lru_cache
 from pathlib import Path
 from jsonschema import Draft7Validator
 
 _ROOT = Path(__file__).parent
+
+
+@lru_cache(maxsize=3)
+def _validator(name):
+    return Draft7Validator(json.loads((_ROOT / f"{name}.schema.json").read_text()))
 
 
 def contract_errors(name, value):
@@ -18,7 +24,7 @@ def contract_errors(name, value):
         json.dumps(value, allow_nan=False)
     except (ValueError, TypeError):
         return ["value must contain finite JSON data"]
-    validator = Draft7Validator(json.loads((_ROOT / f"{name}.schema.json").read_text()))
+    validator = _validator(name)
     errors = [f"{list(e.path)}: {e.message}" for e in validator.iter_errors(value)]
     if not errors and name == "analysis-evidence":
         view = value["view"]
