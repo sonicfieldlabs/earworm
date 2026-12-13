@@ -36,6 +36,61 @@ def test_a_thread_that_never_waited_has_no_record():
     assert result["value"] is None
 
 
+def test_status_reads_committed_reservations_while_a_writer_is_busy(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from akousma.residency import ResidentPool, resident_status
+
+    pool = ResidentPool("oida", directory=tmp_path)
+    pool.observe("moss", 100)
+    with pool.use("moss", 90):
+        with closing(sqlite3.connect(tmp_path / "residents.sqlite3")) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE residents SET uses=2")
+            writer.execute("UPDATE measurements SET peak_mib=200")
+            snapshot = resident_status(tmp_path)
+            assert snapshot["models"][0]["active"] == 1
+            assert snapshot["observed_workers"][0]["peak_mib"] == 100
+            writer.rollback()
+
+
+def test_status_during_first_writer_sees_an_empty_snapshot(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from akousma.residency import resident_status
+
+    with closing(sqlite3.connect(tmp_path / "residents.sqlite3")) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("CREATE TABLE residents (id TEXT PRIMARY KEY)")
+        snapshot = resident_status(tmp_path)
+        assert snapshot["models"] == []
+        assert snapshot["observed_workers"] == []
+        writer.rollback()
+
+
+def test_status_never_creates_a_ledger_or_reaps_a_stale_record(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    from akousma.residency import ResidentPool, resident_status
+
+    directory = tmp_path / "resource space #1"
+    assert resident_status(directory)["models"] == []
+    assert not directory.exists()
+    pool = ResidentPool("germ", directory=directory)
+    pool.observe("small", 10)
+    lock = directory / "abandoned.lock"
+    lock.touch()
+    with closing(sqlite3.connect(directory / "residents.sqlite3")) as db:
+        db.execute("INSERT INTO residents VALUES ('abandoned','oida','large',9000,1,0,0)")
+        db.commit()
+        assert resident_status(directory)["models"] == []
+        assert lock.exists()
+        assert db.execute("SELECT count(*) FROM residents").fetchone()[0] == 1
+        with pool.use("next", 9000, timeout=0):
+            assert not lock.exists()
+            assert [row["model"] for row in resident_status(directory)["models"]] == ["next"]
+
+
 def test_cross_owner_residency_active_idle_crash_and_cancellation(tmp_path, monkeypatch):
     import os
     import subprocess

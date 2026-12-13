@@ -1,6 +1,6 @@
 """Cross-process reservations for models that can outlive their compute lease."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import math
 import os
@@ -22,6 +22,19 @@ def _limit(name, default, minimum=0):
     return value
 
 
+def _live(lock):
+    # The owner holds an exclusive lock for the lifetime of the model.
+    # Shared probes cannot mistake another reader for an active owner.
+    try:
+        with lock.open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
 @contextmanager
 def _ledger(directory):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -36,14 +49,8 @@ def _ledger(directory):
             owner TEXT, model TEXT, peak_mib INTEGER, PRIMARY KEY(owner,model))""")
         for row in db.execute("SELECT id FROM residents").fetchall():
             lock = directory / (row["id"] + ".lock")
-            # The lifetime fd is held even when the owning daemon has no active job.
-            try:
-                with lock.open("rb") as handle:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if _live(lock):
                 continue
-            except FileNotFoundError:
-                pass
             db.execute("DELETE FROM residents WHERE id=?", (row["id"],))
             lock.unlink(missing_ok=True)
         yield db
@@ -52,17 +59,33 @@ def _ledger(directory):
         db.close()
 
 
-def resident_status(directory=None):
-    directory = Path(directory or resource_directory())
-    with _ledger(directory) as db:
-        rows = [
-            dict(row)
-            for row in db.execute(
-                "SELECT owner,model,mib AS reserved_mib,uses AS active,evict AS unloading "
-                "FROM residents ORDER BY owner,model"
-            )
-        ]
+def _snapshot(directory):
+    # Status must not compete for the writer slot while a model is loading.
+    # Only the next writer reaps abandoned reservations.
+    path = directory / "residents.sqlite3"
+    if not path.exists():
+        return [], []
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        # The first writer may still be creating the tables in its transaction.
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            return [], []
+        rows = []
+        for row in db.execute(
+            "SELECT id,owner,model,mib AS reserved_mib,uses AS active,evict AS unloading "
+            "FROM residents ORDER BY owner,model"
+        ):
+            item = dict(row)
+            lock = directory / (item.pop("id") + ".lock")
+            if _live(lock):
+                rows.append(item)
         peaks = [dict(row) for row in db.execute("SELECT * FROM measurements ORDER BY owner,model")]
+        return rows, peaks
+
+
+def resident_status(directory=None):
+    rows, peaks = _snapshot(Path(directory or resource_directory()))
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
         1024**2 if sys.platform == "darwin" else 1024
     )
