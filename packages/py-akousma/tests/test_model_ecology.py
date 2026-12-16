@@ -158,3 +158,20 @@ def test_manifest_cannot_admit_without_owner_verification():
     with pytest.raises(ValueError, match="weights missing"):
         registry.admit(manifest())
     assert registry.catalog() == []
+
+
+def test_new_profile_required_only_for_version_two():
+    original = manifest()
+    assert not contract_errors("model-deployment", original)
+    updated = {**original, "contract": "earworm/model-deployment/v2"}
+    assert contract_errors("model-deployment", updated)
+    profile = dict(category="embedding", repo_or_package="local/example", backend="torch",
+                   runtime_backend="cpu", worker_env="isolated", license="CC-BY-NC-4.0",
+                   license_url="https://example.org/license", license_conditions="research",
+                   commercial_ok=False, gated_hf=False, min_ram_gb=2, est_ram_gb=3,
+                   measured_host="test", sample_rate_hz=24000, channels=1, modalities=["audio"])
+    assert not contract_errors("model-deployment", {**updated, "profile": profile})
+    assert contract_errors("model-deployment", {**original, "profile": profile})
+    for key in profile:
+        incomplete = {k:v for k,v in profile.items() if k != key}
+        assert contract_errors("model-deployment", {**updated, "profile": incomplete})

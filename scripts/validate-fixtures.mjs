@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -36,6 +37,8 @@ function assertSupportedSchema(schema, label, path = "$") {
     "anyOf",
     "if",
     "then",
+    "else",
+    "not",
     "title",
     "description",
     "type",
@@ -81,8 +84,9 @@ function assertSupportedSchema(schema, label, path = "$") {
   for (const [index, childSchema] of (schema.allOf ?? []).entries()) {
     assertSupportedSchema(childSchema, label, `${path}.allOf[${index}]`);
   }
-  if (schema.if) assertSupportedSchema(schema.if, label, `${path}.if`);
-  if (schema.then) assertSupportedSchema(schema.then, label, `${path}.then`);
+  for (const key of ["if", "then", "else", "not"]) {
+    if (key in schema) assertSupportedSchema(schema[key], label, `${path}.${key}`);
+  }
 }
 
 function resolvePointer(document, pointer) {
@@ -93,14 +97,21 @@ function resolvePointer(document, pointer) {
 }
 
 function validate(schema, value, schemas, path = "$", rootSchema = schema) {
+  if (schema === false) return [`${path}: disallowed by schema`];
+  if (schema === true) return [];
   const errors = [];
 
   for (const branch of schema.allOf ?? []) {
     errors.push(...validate(branch, value, schemas, path, rootSchema));
   }
 
-  if (schema.if && schema.then && validate(schema.if, value, schemas, path, rootSchema).length === 0) {
-    errors.push(...validate(schema.then, value, schemas, path, rootSchema));
+  if ("if" in schema) {
+    const matches = validate(schema.if, value, schemas, path, rootSchema).length === 0;
+    const branch = matches ? schema.then : schema.else;
+    if (branch !== undefined) errors.push(...validate(branch, value, schemas, path, rootSchema));
+  }
+  if ("not" in schema && validate(schema.not, value, schemas, path, rootSchema).length === 0) {
+    errors.push(`${path}: matched a forbidden schema`);
   }
 
   if (schema.anyOf) {
@@ -270,6 +281,16 @@ function assertSessionIntegrity(label, session) {
 }
 
 const schemas = await loadSchemas();
+// Check the version gate independently from the deployment's other required fields.
+const deployment = schemas.get("model-deployment.schema.json");
+for (const version of [1, 2]) {
+  for (const hasProfile of [true, false]) {
+    const sample = { contract: `earworm/model-deployment/v${version}` };
+    if (hasProfile) sample.profile = {};
+    const errors = validate({ allOf: deployment.allOf }, sample, schemas, "$", deployment);
+    assert.equal(errors.length === 0, hasProfile === (version === 2), JSON.stringify(sample));
+  }
+}
 const schemaBySuffix = {
   ".next-akousma.json": "akousma-1.7.schema.json",
   ".listening-context.json": "listening-context.schema.json",

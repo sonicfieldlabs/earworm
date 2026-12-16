@@ -27,8 +27,7 @@ export interface AnalysisEvidence {
   result: Record<string, unknown>;
   limitations: string[];
 }
-export interface ModelDeployment {
-  contract: "earworm/model-deployment/v1";
+interface DeploymentFields {
   id: string;
   owner: string;
   adapter: string;
@@ -43,3 +42,25 @@ export interface ModelDeployment {
   max_output_seconds: number;
   measured_peak_memory_mib: number | null;
 }
+
+export type ModelDeployment = DeploymentFields & (
+  | { contract: "earworm/model-deployment/v1" }
+  | { contract: "earworm/model-deployment/v2"; profile: {
+      category: "understanding" | "embedding" | "judge" | "processing" | "generation" | "latent_codec";
+      repo_or_package: string;
+      backend: string;
+      runtime_backend: "mlx" | "mps" | "cuda" | "cpu" | "onnx" | "tf";
+      worker_env: string;
+      license: string;
+      license_url: string;
+      license_conditions: string;
+      commercial_ok: boolean;
+      gated_hf: boolean;
+      min_ram_gb: number;
+      est_ram_gb: number;
+      measured_host: string;
+      sample_rate_hz: number;
+      channels: number;
+      modalities: string[];
+    } }
+);
