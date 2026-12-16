@@ -170,3 +170,29 @@ def test_previous_peak_raises_future_reservation(tmp_path):
     ResidentPool("owner", directory=tmp_path).observe("test", 123.4)
     with ResidentPool("owner", directory=tmp_path).use("test", 80):
         assert resident_status(tmp_path)["models"][0]["reserved_mib"] == 124
+
+
+def test_catalog_is_read_only_and_accounts_for_the_exact_worker(tmp_path, monkeypatch):
+    from akousma.capabilities import reservation
+    from akousma.residency import ResidentPool
+
+    directory = tmp_path / "leases"
+    monkeypatch.setenv("LISTENINGSTACK_RESOURCE_DIR", str(directory))
+    monkeypatch.setenv("LISTENINGSTACK_MODEL_BUDGET_MIB", "16000")
+    assert not admission.admission_status()["busy"]
+    assert not directory.exists()
+    pool = ResidentPool("a")
+    pool.observe("worker", 16001)
+    with pool.use("first", 7000):
+        snapshot = admission.admission_status()
+        assert reservation(snapshot, "a", "worker", 1)["residency"] == "over_budget"
+        assert reservation(snapshot, "b", "worker", 1)["residency"] == "fits"
+        assert reservation(snapshot, "a", "first", 7000, resident=True)["residency"] == "reuse"
+        assert reservation(snapshot, "a", "second", 7000)["residency"] == "wait"
+        snapshot["residency"]["models"][0]["active"] = 0
+        assert reservation(snapshot, "a", "second", 7000)["residency"] == "eviction_required"
+    assert not (directory / "heavy.lock").exists()
+    with admission.heavy_lease("a", "run"):
+        snapshot = admission.admission_status()
+        assert reservation(snapshot, "b", "model", 1, heavy=True)["busy"]
+        assert not reservation(snapshot, "b", "model", 1)["busy"]

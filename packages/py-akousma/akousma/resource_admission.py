@@ -119,9 +119,16 @@ def last_wait_seconds():
 def admission_status():
     from .residency import resident_status
     resident = resident_status()
-    with _open_lock() as stream:
+    idle = dict(residency=resident, capacity=1, busy=False, holder=None,
+                scope="managed heavy operations")
+    try:
+        stream = (resource_directory() / "heavy.lock").open("rb")
+    except FileNotFoundError:
+        return idle
+    with stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Shared probes coexist and never create a lease or its parent directory.
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             holder = None
             try:
@@ -138,14 +145,7 @@ def admission_status():
                 "holder": holder,
                 "scope": "managed heavy operations",
             }
-        fcntl.flock(stream, fcntl.LOCK_UN)
-        return {
-            "residency": resident,
-            "capacity": 1,
-            "busy": False,
-            "holder": None,
-            "scope": "managed heavy operations",
-        }
+        return idle
 
 
 def admitted(owner, *, checkpoint=None):
