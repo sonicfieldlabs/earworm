@@ -915,9 +915,11 @@ def akousma_to_auditum(
             else:
                 effective_status = "withheld" if prov.get("consent_status") == "restricted" else "absent"
 
-        if (store is not None and actual_sha and effective_status in {"embedded", "external"}
-                and store.media_revoked(record["akousma_id"], actual_sha, audience=destination, for_export=True)):
-            raise ValueError("Media release revoked for this export destination")
+        if store is not None and actual_sha and effective_status in {"embedded", "external"}:
+            if store.media_revoked(record["akousma_id"], actual_sha, audience=destination, for_export=True):
+                raise ValueError("Media release revoked for this export destination")
+            if not store.canonical_media_allowed(record["akousma_id"], actual_sha, audience=destination):
+                raise ValueError("No current host-approved media release for this audience")
         if effective_status == "ephemeral_local":
             media_entries.append({
                 "id": "m0",

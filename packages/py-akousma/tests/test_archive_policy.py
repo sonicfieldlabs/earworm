@@ -254,6 +254,9 @@ def test_revoked_successor_and_scoped_approvals(tmp_path):
         before = host.get(rid)
         assert not host.canonical_media_allowed(rid, digest)
         assert host.canonical_media_allowed(rid, digest, audience="research")
+        with pytest.raises(ValueError, match="host-approved"):
+            host.export_record_as_auditum(rid)
+        assert host.export_record_as_auditum(rid, **opts)
         rev = release_successor(bundle, grant, revoked=True, at="2020-01-02T00:00:00Z")
         result = host.put_auditum(bundle, import_akousma=True, audience="research")
         assert result["canonical_admission"] == "revocation_only"
@@ -281,6 +284,32 @@ def test_revoked_successor_and_scoped_approvals(tmp_path):
         assert host.canonical_media_allowed(rid, digest, audience="research")
         assert not host.canonical_media_allowed(rid, digest)
         assert host.media_revoked(rid, digest, audience="research", for_export=True)
+
+
+def test_withdrawal_and_unrelated_approved_grant_do_not_replay_canonical_admission(tmp_path):
+    data = b"recording"
+    digest = hashlib.sha256(data).hexdigest()
+    bundle = tmp_path / "bundle"
+    with AkousmataStore(tmp_path / "host") as host:
+        item = base(uri=host.put_audio(data), content_hash="sha256:" + digest)
+        item["created_at"] = "2020-01-01T00:00:00Z"
+        rid = host.put(item)
+        host.export_record_as_auditum(rid, bundle, media_release_audience="research",
+                                      media_release_authority="steward")
+        original = host.put_auditum(bundle)
+        revised = host.get(rid)
+        revised["provenance"]["rights_note"] = "later rights decision"
+        host.put(revised)
+        release_successor(bundle, original, revoked=True, at="2020-01-02T00:00:00Z")
+        other = release_successor(bundle, original, audience="public", revoked=False, at="2020-01-03T00:00:00Z")
+        raw = auditum.pack(bundle, tmp_path / "successor.auditum").read_bytes()
+        host.approve_auditum_media(hashlib.sha256(raw).hexdigest(), audience="public", receipt_ids=[other])
+        result = host.put_auditum(raw, import_akousma=True, audience="public")
+        assert result["canonical_admission"] == "revocation_only"
+        assert host.get(rid) == revised
+        assert host.media_revoked(rid, digest, audience="research")
+        _, _, _, layers, _ = host.verified_auditum(result["genesis_id"])
+        assert host.media_authorization(result, layers, digest, audience="public")[0] == ["public"]
 
 
 @pytest.mark.parametrize("identity", ["genesis", "profile", "secondary", "urn"])

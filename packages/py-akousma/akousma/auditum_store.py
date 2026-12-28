@@ -506,11 +506,15 @@ class ArchiveStore:
                 self.conn.defer_cleanup(self._archive_path(old["archive_sha256"]), "archive")
             # A verified withdrawal for a previously indexed object updates
             # policy even when its canonical account cannot be materialized.
-            # Never replay a canonical import or attach bytes for this update.
+            # An approval for another audience must not turn a new withdrawal
+            # into a canonical import. A subsequent authorized restore of an
+            # already indexed successor can materialize its designated media.
             known_media = {m.get("sha256") for m in old["media"]} if old else set()
             revocation_update = any(
                 r.get("revoked") and r["media_sha256"] in known_media and r["genesis_id"] == gid
-                and not self.media_authorization(summary, layers, r["media_sha256"], audience=audience)[0]
+                and (new_policy or not self.media_authorization(
+                    summary, layers, r["media_sha256"], audience=audience,
+                )[0])
                 for layer in layers.values() if layer.get("subtype") == "media_release"
                 for r in layer["media_releases"]
             )
