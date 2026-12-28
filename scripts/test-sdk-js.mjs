@@ -181,6 +181,18 @@ assert.throws(() =>
   createAkousma({ audio: { asset_id: "x" }, originatingApp: "oida", covenant: { name: "no id" } })
 );
 
+const covenantCases = JSON.parse(readFileSync(new URL("../tests/contracts/covenant-cases.json", import.meta.url)));
+for (const { name, covenant, valid } of covenantCases) {
+  const create = () => createAkousma({ audio: { asset_id: "cov" }, originatingApp: "oida", covenant });
+  if (valid) assert.deepEqual(create().covenant, covenant, name);
+  else assert.throws(create, /covenant/, name);
+  for (let minor = 3; minor <= 9; minor++) {
+    const record = { ...sovereign, schema_version: `1.${minor}.0`, covenant };
+    assert.equal(akousmaShapeErrors(record).length === 0, valid, `${record.schema_version}: ${name}`);
+  }
+}
+console.log(`covenant: ${covenantCases.length} shared cases passed across 1.3–1.9`);
+
 // v1.4: accountable auditums preserve plural listening and scoped authority
 const accountable = createAkousma({
   audio: { asset_id: "auditum_1" },

@@ -215,6 +215,8 @@ def _fallback_validation_errors(record: dict[str, Any]) -> list[str]:
 
     if isinstance(record.get("lineage"), dict) and "parent_akousma_ids" not in record["lineage"]:
         errors.append("lineage: 'parent_akousma_ids' is required")
+    if "covenant" in record:
+        errors.append("covenant: validation requires jsonschema")
     return errors
 
 
@@ -223,6 +225,19 @@ def _cached_schema_validator():
     from jsonschema import Draft7Validator
 
     return Draft7Validator(load_schema())
+
+
+@lru_cache(maxsize=1)
+def _covenant_validator():
+    validator = _cached_schema_validator()
+    return validator.evolve(schema=validator.schema["properties"]["covenant"])
+
+
+def _check_covenant(block: dict[str, Any]) -> None:
+    problem = next(_covenant_validator().iter_errors(block), None)
+    if problem is not None:
+        path = "/".join(str(part) for part in problem.path)
+        raise ValueError(f"covenant: invalid {path or 'block'} ({problem.validator})")
 
 
 def validation_errors(record: dict[str, Any], *, validate_native=None, resolve_object=None) -> list[str]:
@@ -344,7 +359,8 @@ def new_akousma(
         record["location"] = dict(location)
     if capture:
         record["capture"] = dict(capture)
-    if covenant:
+    if covenant is not None:
+        _check_covenant(covenant)
         record["covenant"] = dict(covenant)
     if auditum:
         record["auditum"] = dict(auditum)
@@ -478,12 +494,9 @@ def covenant(
     honest absence — what was withheld under its rules, counted and attributed,
     never described. The covenant's full text stays with its author; the
     record stays export-safe by construction."""
-    covenant_id = str(covenant_id).strip()
-    if not covenant_id:
+    if not isinstance(covenant_id, str) or not covenant_id.strip():
         raise ValueError("covenant: id must be a non-empty string")
-    if commitments is not None and int(commitments) < 0:
-        raise ValueError(f"covenant: commitments must be >= 0, got {commitments}")
-    block: dict[str, Any] = {"id": covenant_id}
+    block: dict[str, Any] = {"id": covenant_id.strip()}
     if name:
         block["name"] = name
     if version:
@@ -492,16 +505,19 @@ def covenant(
         block["contract"] = contract
     if sha256_hex:
         block["sha256"] = sha256_hex
-    if extends:
-        block["extends"] = [str(item) for item in extends]
-    if rules_applied:
-        block["rules_applied"] = [str(item) for item in rules_applied]
-    if withheld:
-        block["withheld"] = [dict(item) for item in withheld]
+    for key, items in (("extends", extends), ("rules_applied", rules_applied), ("withheld", withheld)):
+        if items is not None:
+            if isinstance(items, (str, bytes, dict)) or not isinstance(items, Iterable):
+                raise ValueError(f"covenant: {key} must be an array")
+            if values := list(items):
+                block[key] = values
     if commitments is not None:
-        block["commitments"] = int(commitments)
+        block["commitments"] = commitments
     if note:
         block["note"] = note
+    _check_covenant(block)
+    if "withheld" in block:
+        block["withheld"] = [dict(item) for item in block["withheld"]]
     return block
 
 

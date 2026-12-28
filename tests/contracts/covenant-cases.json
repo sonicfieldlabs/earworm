@@ -1,0 +1,18 @@
+[
+  {"name":"identity only","valid":true,"covenant":{"id":"river/2"}},
+  {"name":"open metadata","valid":true,"covenant":{"id":"river/2","extends":["parent/1"],"rules_applied":["do_not_reveal:speech"],"withheld":[{"rule":"do_not_reveal","subject":"speech","count":0,"future":true}],"commitments":0,"note":"owner note","extra":1}},
+  {"name":"empty arrays","valid":true,"covenant":{"id":"river/2","rules_applied":[],"withheld":[]}},
+  {"name":"missing id","valid":false,"covenant":{}},
+  {"name":"empty id","valid":false,"covenant":{"id":""}},
+  {"name":"numeric id","valid":false,"covenant":{"id":42}},
+  {"name":"string rules","valid":false,"covenant":{"id":"river/2","rules_applied":"ignore:speech"}},
+  {"name":"invalid rule","valid":false,"covenant":{"id":"river/2","rules_applied":[42]}},
+  {"name":"object instead of array","valid":false,"covenant":{"id":"river/2","withheld":{"count":1}}},
+  {"name":"string entry","valid":false,"covenant":{"id":"river/2","withheld":["speech"]}},
+  {"name":"null entry","valid":false,"covenant":{"id":"river/2","withheld":[null]}},
+  {"name":"negative count","valid":false,"covenant":{"id":"river/2","withheld":[{"count":-1}]}},
+  {"name":"fractional count","valid":false,"covenant":{"id":"river/2","withheld":[{"count":0.5}]}},
+  {"name":"boolean count","valid":false,"covenant":{"id":"river/2","withheld":[{"count":true}]}},
+  {"name":"invalid subject","valid":false,"covenant":{"id":"river/2","withheld":[{"subject":7}]}},
+  {"name":"invalid commitments","valid":false,"covenant":{"id":"river/2","commitments":-1}}
+]
