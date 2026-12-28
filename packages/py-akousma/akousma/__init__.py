@@ -919,7 +919,8 @@ class AkousmataStore(ArchiveStore):
         "run_memories",
         "circuit_steps",
         "record_overlays",
-        "auditum_records", "store_changes", "auditum_cuts", "auditum_revocations", "auditum_approvals",
+        "auditum_records", "auditum_identities", "auditum_materialized", "overlay_target_history",
+        "store_changes", "auditum_cuts", "auditum_revocations", "auditum_approvals",
     })
     _REQUIRED_COLUMNS = frozenset({
         "lat",
@@ -1460,6 +1461,8 @@ class AkousmataStore(ArchiveStore):
                 raise ValueError(
                     f"akousma {rid!r} has an existing listening account; create a new record with auditum.revision instead of overwriting it"
                 )
+            if existing is not None and existing != record:
+                self._remember_overlay_base(existing)
             self.conn.execute(
                 """INSERT OR REPLACE INTO akousmata
                    (akousma_id, created_at, originating_app, source_type, origin,
@@ -1845,18 +1848,43 @@ class AkousmataStore(ArchiveStore):
 
     def changed_since(
         self,
-        iso_timestamp: str,
+        iso_timestamp: str | int = 0,
         *,
+        sequence: int | None = None,
         limit: int = 200,
         after_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Records after a durable watcher cursor.
+        with_sequence: bool = False,
+    ) -> list:
+        """Return live effective records in durable last-change order.
 
-        ``after_id`` disambiguates records sharing the same timestamp, so a
-        bounded batch cannot skip siblings when more than ``limit`` records
-        were captured within one clock tick. Existing callers that omit it
-        retain the original strictly-after timestamp behavior.
+        An integer cursor (default zero) includes historical imports and
+        overlay edits. Use with_sequence=True for (sequence, record) pairs
+        when paging. Only explicit ISO strings use the legacy capture order.
+        For individual events including deletion use changes_since().
         """
+        if sequence is not None:
+            if iso_timestamp != 0:
+                raise ValueError("Specify a single change cursor")
+            iso_timestamp = sequence
+        if type(iso_timestamp) is int:
+            if iso_timestamp < 0 or after_id is not None:
+                raise ValueError("A sequence cursor must be nonnegative and cannot use after_id")
+            rows = self.conn.execute("""
+                SELECT c.akousma_id, max(c.sequence) AS seq FROM store_changes c
+                JOIN akousmata a ON a.akousma_id=c.akousma_id
+                WHERE c.sequence>? AND c.event IN ('record','overlay','archive')
+                GROUP BY c.akousma_id ORDER BY seq LIMIT ?
+            """, (iso_timestamp, limit)).fetchall()
+            results = []
+            for rid, seq in rows:
+                record = self.effective_record(rid)
+                if record is not None:
+                    results.append((seq, record) if with_sequence else record)
+            return results
+        if not isinstance(iso_timestamp, str) or with_sequence:
+            raise ValueError("Expected an integer sequence or an ISO timestamp")
+        from datetime import datetime
+        datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
         if after_id is None:
             rows = self.conn.execute(
                 "SELECT record FROM akousmata WHERE created_at>? ORDER BY created_at ASC, akousma_id ASC LIMIT ?",
@@ -1883,25 +1911,22 @@ class AkousmataStore(ArchiveStore):
 
         With ``delete_audio`` the content-addressed object is also removed —
         but only when no other record references the same content hash.
-        Returns ``None`` when the record does not exist. Edges pointing AT the
+        Returns None if neither a record nor linked archives exist. Edges pointing AT the
         forgotten record are kept: absence is information, and ``verify()``
         reports them as dangling rather than erasing the trace. The receipt
         retains no summary, tags, location, audio URI, or forgotten content."""
-        owns_tx = not self.conn.in_transaction
-        if owns_tx:
-            self.conn.execute("BEGIN IMMEDIATE")
-        unlink_path: Path | None = None
-        try:
+        akousma_id = akousma_id.removeprefix("urn:sfl:akousma:")
+        with self.write_transaction():
+            unlink_path: Path | None = None
             record = self.get(akousma_id)
-            if record is None:
-                if owns_tx and self.conn.in_transaction:
-                    self.conn.rollback()
+            linked = self._linked_archives(akousma_id)
+            if record is None and not linked:
                 return None
             audio_deleted = False
             shared_audio_preserved = False
-            if delete_audio:
-                content_hash = str(record.get("audio", {}).get("content_hash") or "")
-                uri = str(record.get("audio", {}).get("uri") or "")
+            if delete_audio and record is not None:
+                content_hash = str((record.get("audio") or {}).get("content_hash") or "")
+                uri = str((record.get("audio") or {}).get("uri") or "")
                 others = [
                     r for r in self.conn.execute(
                         "SELECT akousma_id FROM akousmata WHERE "
@@ -1945,15 +1970,11 @@ class AkousmataStore(ArchiveStore):
             self.conn.execute("DELETE FROM listener_type_index WHERE akousma_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM circuit_steps WHERE akousma_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM record_overlays WHERE target_akousma_id=?", (akousma_id,))
-            self._remove_linked_archives(akousma_id)
+            self.conn.execute("DELETE FROM overlay_target_history WHERE akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM auditum_materialized WHERE akousma_id=?", (akousma_id,))
+            self._remove_linked_archives(linked)
             if unlink_path is not None:
                 self.conn.defer_cleanup(unlink_path, "audio")
-            if owns_tx:
-                self.conn.commit()
-        except Exception:
-            if owns_tx and self.conn.in_transaction:
-                self.conn.rollback()
-            raise
         return receipt
 
     def forget(

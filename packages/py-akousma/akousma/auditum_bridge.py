@@ -333,6 +333,71 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             cur[path[-1]] = deepcopy(item["value"])
 
 
+def _target_fields(record):
+    """Only these fields can change across locator quarantine or consent edits."""
+    extensions = record.get("extensions") or {}
+    fields = {"extensions_present": "extensions" in record, "app_present": "akousmata.app" in extensions}
+    for obj, keys in (
+        (record.get("audio") or {}, ("uri",)),
+        (record.get("provenance") or {}, ("consent_status", "rights_note")),
+        (extensions.get("akousmata.app") or {}, ("consent_set_by",)),
+    ):
+        for key in keys:
+            if key in obj:
+                fields[key] = obj[key]
+    return fields
+
+
+def _verify_target(record, digest, fields):
+    """Recompute a previous base from a bounded delta. Never trust a detached digest."""
+    if not isinstance(fields, dict) or not _SHA256_HEX_RE.fullmatch(digest):
+        raise ValueError("Invalid overlay target proof")
+    prior = deepcopy(record)
+    extensions = prior.setdefault("extensions", {})
+    app = extensions.setdefault("akousmata.app", {})
+    for obj, keys in (
+        (prior.get("audio"), ("uri",)),
+        (prior["provenance"], ("consent_status", "rights_note")),
+        (app, ("consent_set_by",)),
+    ):
+        if obj is None:
+            continue
+        for key in keys:
+            if key in fields:
+                if not isinstance(fields[key], str):
+                    raise ValueError("Invalid overlay target fields")
+                obj[key] = fields[key]
+            else:
+                obj.pop(key, None)
+    if not app and not fields.get("app_present"):
+        extensions.pop("akousmata.app", None)
+    if not extensions and not fields.get("extensions_present"):
+        prior.pop("extensions", None)
+    if fields != _target_fields(prior) or digest not in (canonical_legacy_sha256(prior), _historical_sha256(prior)):
+        raise ValueError("Invalid overlay target proof")
+
+
+def _is_feature(key, value):
+    if not isinstance(value, (list, dict)):
+        return False
+    if key in _FEATURE_OFFLOAD_KEYS or key.lower() in {
+        "mfcc", "chroma", "spectrum", "spectral_features", "feature_vector", "featurevector",
+        "similarityvector", "feature_values", "dsp_features", "spectral_bands",
+    }:
+        return True
+    # Producer-specific numeric arrays and matrices also carry raw DSP data.
+    return isinstance(value, list) and bool(value) and all(
+        type(item) in (int, float) or (isinstance(item, list) and _is_feature("", item))
+        for item in value
+    )
+
+
+def _contains_features(value):
+    if isinstance(value, dict):
+        return any(_is_feature(k, item) or _contains_features(item) for k, item in value.items())
+    return isinstance(value, list) and any(_contains_features(item) for item in value)
+
+
 def _offload_large_features(
     obj: Any,
     path: list[str],
@@ -348,7 +413,7 @@ def _offload_large_features(
             child_path = [*path, k]
             if isinstance(v, (list, dict)):
                 raw_bytes = json.dumps(v, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                should_offload = (
+                should_offload = _is_feature(k, v) or (
                     len(raw_bytes) >= threshold_bytes
                     and (
                         isinstance(v, list)
@@ -402,7 +467,7 @@ def _restore_offloaded_features(
         fpath = item.get("path")
         jpath = item.get("json_path")
         if (not isinstance(fpath, str) or not _FEATURE_PATH_RE.fullmatch(fpath)
-                or not isinstance(jpath, list) or not jpath or jpath[0] not in ("listening", "extensions")
+                or not isinstance(jpath, list) or not jpath or jpath[0] not in ("listening", "extensions", "annotations")
                 or not all(isinstance(key, str) for key in jpath)):
             raise ValueError("Invalid offloaded feature path")
         raw = payloads.get(fpath)
@@ -541,6 +606,7 @@ def _prepare_overlay_disclosures(
     *,
     record_authority: str,
     fallback_created_at: str,
+    private_account: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract sensitive overlay payload fields into Merkle-isolated owner_local disclosures."""
     raw_payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
@@ -579,6 +645,15 @@ def _prepare_overlay_disclosures(
             "target_field": target_field,
         })
 
+    if private_account or _contains_features(raw_payload):
+        # The actor, reason and free-form edits may each identify the listener.
+        # Keep the whole body together so an owner can verify the original id.
+        _restore_private_entries(sanitized_payload, location_entries + private_entries)
+        body = {"payload": sanitized_payload, "actor": overlay["actor"]}
+        if "reason" in overlay:
+            body["reason"] = overlay["reason"]
+        _add_overlay_disc("private_note", "overlay.private_body", "private_body", [body])
+        return {}, overlay_disclosures, overlay_bindings
     if location_entries:
         _add_overlay_disc("location", "overlay.location", "location_entries", location_entries)
     if private_entries:
@@ -613,6 +688,7 @@ def _build_overlay_annotation_layer(
     else:
         sanitized_payload, overlay_disclosures, overlay_bindings = prepared
 
+    isolated = any(b["target_field"] == "overlay.private_body" for b in overlay_bindings)
     ext_overlay: dict[str, Any] = {
         "overlay_id": overlay["overlay_id"],
         "overlay_kind": kind,
@@ -632,14 +708,14 @@ def _build_overlay_annotation_layer(
         "created_at": _normalize_rfc3339(overlay.get("created_at")),
         "target_layer_ids": [genesis_id],
         "annotation_type": annot_type_map.get(kind, "other"),
-        "actor": {"type": "human", "id": str(overlay.get("actor") or "operator")},
+        "actor": {"type": "human", "id": "local-curator" if isolated else str(overlay.get("actor") or "operator")},
         "ext": {
             AUDITUM_AKOUSMA_PROFILE_ID: ext_overlay,
         },
     }
     if kind == "summary_rename" and isinstance(sanitized_payload.get("summary"), str):
         layer["title"] = sanitized_payload["summary"][:512]
-    if isinstance(overlay.get("reason"), str) and overlay["reason"].strip():
+    if not isolated and isinstance(overlay.get("reason"), str) and overlay["reason"].strip():
         layer["note"] = overlay["reason"].strip()[:8192]
     if kind == "relation":
         rels = sanitized_payload.get("relations") if isinstance(sanitized_payload.get("relations"), list) else (
@@ -699,7 +775,19 @@ def akousma_to_auditum(
     legacy_sha256 = canonical_legacy_sha256(original)
     private_entries: list[dict[str, Any]] = []
     app = (record.get("extensions") or {}).get("akousmata.app") or {}
-    private_account = isinstance(app, dict) and (app.get("human_record") or {}).get("privacy") == "private"
+    human = (app.get("human_record") or {}) if isinstance(app, dict) else {}
+    manual = bool(human) or "human.note" in (record.get("listening") or {})
+    private_account = manual and (
+        any(obj.get(key) in ("private", "owner_local") for obj in (human, app, record)
+            if isinstance(obj, dict) for key in ("privacy", "visibility"))
+        or blocks_untyped_prose(retained_covenant(record))
+    )
+    nonlocal_export = target_projection != "full" or not local_only or export_context is not None or bool(strip_audiences)
+    destination = (export_context or {}).get("destination_audience", media_release_audience)
+    if media_release_audience and destination != media_release_audience:
+        raise ValueError("Media release audience differs from export destination")
+    if store is not None and store.forgotten(record["akousma_id"]):
+        raise ValueError("Cannot export a forgotten akousma")
     record = _extract_private_entries({k: v for k, v in record.items() if k != "location"},
                                       [], private_entries, private_account)
     created_at = _normalize_rfc3339(record.get("created_at"))
@@ -758,13 +846,17 @@ def akousma_to_auditum(
     # 2. Offload heavy DSP / spectral / similarity arrays into features/sha256/<hex>.json
     offloaded_records: list[dict[str, Any]] = []
     feature_blobs: dict[str, tuple[bytes, str, str]] = {}
-    if offload_features:
+    if offload_features or nonlocal_export:
         clean_listening = _offload_large_features(
             clean_listening,
             ["listening"],
             threshold_bytes=feature_offload_threshold_bytes,
             offloaded_records=offloaded_records,
             feature_blobs=feature_blobs,
+        )
+        clean_annotations = _offload_large_features(
+            clean_annotations, ["annotations"], threshold_bytes=feature_offload_threshold_bytes,
+            offloaded_records=offloaded_records, feature_blobs=feature_blobs,
         )
         clean_extensions = _offload_large_features(
             clean_extensions,
@@ -823,6 +915,9 @@ def akousma_to_auditum(
             else:
                 effective_status = "withheld" if prov.get("consent_status") == "restricted" else "absent"
 
+        if (store is not None and actual_sha and effective_status in {"embedded", "external"}
+                and store.media_revoked(record["akousma_id"], actual_sha, audience=destination, for_export=True)):
+            raise ValueError("Media release revoked for this export destination")
         if effective_status == "ephemeral_local":
             media_entries.append({
                 "id": "m0",
@@ -836,6 +931,11 @@ def akousma_to_auditum(
         elif effective_status == "external":
             if not actual_sha:
                 raise ValueError("akousma_to_auditum: external/thin media requires a valid 64-hex SHA-256 content_hash")
+            if nonlocal_export and not external_resolvers:
+                raise ValueError("Thin export requires approved external resolvers")
+            if external_resolvers is not None and (not isinstance(external_resolvers, list) or
+                    not all(isinstance(v, str) and v and v == v.strip() for v in external_resolvers)):
+                raise ValueError("Invalid external resolvers")
             resolvers = list(external_resolvers) if external_resolvers else [f"cas:sha256:{actual_sha}"]
             ext_entry: dict[str, Any] = {
                 "id": "m0",
@@ -874,6 +974,12 @@ def akousma_to_auditum(
                 "absence_kind": ak,
                 "attributed_to": attr,
             })
+
+    if overlays and store is not None:
+        targets = {ov["target_record_sha256"] for ov in overlays}
+        history = store.overlay_target_history(original, targets)
+        if history:
+            _add_disclosure("owner_local", "other", "overlay.target_history", {"overlay_targets": history})
 
     # 4. Build and validate the org.sonicfieldlabs.akousma/1 extension payload
     profile_payload: dict[str, Any] = {
@@ -952,11 +1058,11 @@ def akousma_to_auditum(
                 ov,
                 record_authority=record_authority,
                 fallback_created_at=created_at,
+                private_account=private_account,
             ),
         )
         for ov in ordered_overlays
     ]
-    nonlocal_export = target_projection != "full" or not local_only or export_context is not None or bool(strip_audiences)
     initial_projection = "thin" if target_projection == "thin" else "full"
 
     with tempfile.TemporaryDirectory(prefix="akousma-auditum-") as tmp_str:
@@ -1246,6 +1352,18 @@ def akousma_to_auditum(
                     )
                     break
 
+        # Recheck after deriving the actual genesis. A freshly authored DAG
+        # cannot stand in for an already revoked encounter.
+        if store is not None:
+            if store.forgotten(genesis_id):
+                raise ValueError("Cannot export a forgotten Auditum encounter")
+            for media in manifest["media"]:
+                if media["status"] in ("embedded", "external") and store.media_revoked(
+                    record["akousma_id"], media["sha256"], genesis_id=genesis_id,
+                    audience=destination, for_export=True,
+                ):
+                    raise ValueError("Media release revoked for this export destination")
+
         # Optional decoupled media_release layer (required if non-local projection keeps embedded audio)
         release_id = None
         if embedded_media_sha and (media_release_audience or media_release_authority):
@@ -1439,6 +1557,7 @@ def _extract_overlays_from_layers(
         if not isinstance(ov_ext, dict) or "overlay_id" not in ov_ext or "overlay_kind" not in ov_ext:
             continue
         payload = deepcopy(ov_ext.get("payload") if isinstance(ov_ext.get("payload"), dict) else {})
+        private_body = None
         for binding in ov_ext.get("disclosure_bindings") or []:
             if not isinstance(binding, dict):
                 continue
@@ -1447,6 +1566,10 @@ def _extract_overlays_from_layers(
             if disc is None:
                 continue
             dpayload = disc.get("payload") or {}
+            if dpayload.get("overlay_id") != ov_ext["overlay_id"] or did not in layer.get("disclosures", []):
+                raise ValueError("Invalid overlay disclosure binding")
+            if binding.get("target_field") == "overlay.private_body":
+                [private_body] = dpayload["private_body"]
             if isinstance(dpayload.get("location_entries"), list):
                 _restore_private_entries(payload, dpayload["location_entries"])
             if isinstance(dpayload.get("private_entries"), list):
@@ -1465,6 +1588,10 @@ def _extract_overlays_from_layers(
         }
         if isinstance(layer.get("note"), str) and layer["note"]:
             ov_out["reason"] = layer["note"]
+        if private_body is not None:
+            if not isinstance(private_body, dict) or set(private_body) - {"payload", "actor", "reason"}:
+                raise ValueError("Invalid private overlay")
+            ov_out.update(private_body)
         extracted.append(ov_out)
     return _topo_sort_overlays(extracted)
 

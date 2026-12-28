@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import auditum
-from auditum.graph import active
+from auditum.graph import active, instant
 
 from . import auditum_bridge as bridge
 
@@ -20,12 +20,23 @@ class StoreConnection(sqlite3.Connection):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.pending = set()
+        self._callbacks = {}
+        # The marker participates in SQLite savepoints, unlike a Python list.
+        super().execute("CREATE TEMP TABLE after_commit (token INTEGER PRIMARY KEY)")
+
+    def defer_after_commit(self, callback):
+        """Run a reachability-checked cleanup only after its transaction commits."""
+        if not self.in_transaction:
+            raise RuntimeError("Cleanup requires a transaction")
+        token = len(self._callbacks) + 1
+        super().execute("INSERT INTO temp.after_commit VALUES (?)", (token,))
+        self._callbacks[token] = callback
 
     def defer_cleanup(self, path, kind):
         self.pending.add((path, kind))
 
     def _finish(self):
-        if self.in_transaction or not self.pending:
+        if self.in_transaction or not (self.pending or self._callbacks):
             return
         # Serialize the final reachability check with other store writers.
         super().execute("BEGIN IMMEDIATE")
@@ -47,8 +58,15 @@ class StoreConnection(sqlite3.Connection):
                 if not used:
                     path.unlink(missing_ok=True)
             self.pending.clear()
-        finally:
+            for (token,) in super().execute("SELECT token FROM temp.after_commit").fetchall():
+                self._callbacks[token]()
+            if self._callbacks:
+                super().execute("DELETE FROM temp.after_commit")
+                self._callbacks.clear()
+            super().commit()
+        except BaseException:
             super().rollback()
+            raise
 
     def commit(self):
         super().commit()
@@ -60,7 +78,7 @@ class StoreConnection(sqlite3.Connection):
 
     def execute(self, *args, **kwargs):
         result = super().execute(*args, **kwargs)
-        if self.pending and not self.in_transaction:
+        if (self.pending or self._callbacks) and not self.in_transaction:
             self._finish()
         return result
 
@@ -71,7 +89,7 @@ class StoreConnection(sqlite3.Connection):
             self._finish()
 
     def close(self):
-        if self.pending:
+        if self.pending or self._callbacks:
             self.rollback()
         super().close()
 
@@ -94,6 +112,21 @@ class ArchiveStore:
         sql("""CREATE TABLE IF NOT EXISTS auditum_approvals (
             archive_sha256 TEXT, audience TEXT, receipts TEXT NOT NULL, local_snapshot INTEGER NOT NULL,
             PRIMARY KEY(archive_sha256,audience))""")
+        sql("""CREATE TABLE IF NOT EXISTS auditum_identities (
+            genesis_id TEXT NOT NULL, akousma_id TEXT NOT NULL,
+            PRIMARY KEY(genesis_id, akousma_id))""")
+        sql("CREATE INDEX IF NOT EXISTS auditum_identity_lookup ON auditum_identities(akousma_id)")
+        sql("""INSERT OR IGNORE INTO auditum_identities
+               SELECT genesis_id, akousma_id FROM auditum_records WHERE akousma_id IS NOT NULL
+               UNION SELECT genesis_id, substr(j.value, length('urn:sfl:akousma:')+1)
+               FROM auditum_records, json_each(logical_ids_json) j
+               WHERE j.value GLOB 'urn:sfl:akousma:*'""")
+        sql("""CREATE TABLE IF NOT EXISTS auditum_materialized (
+            akousma_id TEXT PRIMARY KEY, genesis_id TEXT NOT NULL, digest TEXT NOT NULL)""")
+        sql("""CREATE TABLE IF NOT EXISTS overlay_target_history (
+            akousma_id TEXT, target_sha256 TEXT, fields_json TEXT NOT NULL,
+            PRIMARY KEY(akousma_id, target_sha256))""")
+        sql("CREATE INDEX IF NOT EXISTS revocation_lookup ON auditum_revocations(digest, genesis_id)")
         seed = not sql("SELECT 1 FROM sqlite_master WHERE type='table' AND name='store_changes'").fetchone()
         sql("""CREATE TABLE IF NOT EXISTS store_changes (
             sequence INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT NOT NULL, akousma_id TEXT, genesis_id TEXT)""")
@@ -120,7 +153,8 @@ class ArchiveStore:
         )]
 
     @contextmanager
-    def _archive_transaction(self):
+    def write_transaction(self):
+        """Join a caller transaction via savepoint or own an immediate transaction."""
         nested = self.conn.in_transaction
         self.conn.execute("SAVEPOINT archive_import" if nested else "BEGIN IMMEDIATE")
         try:
@@ -138,12 +172,14 @@ class ArchiveStore:
                     self.conn.rollback()
             raise
 
-    def _remove_linked_archives(self, rid):
-        rows = self.conn.execute(
+    def _linked_archives(self, rid):
+        return self.conn.execute(
             """SELECT genesis_id,archive_sha256 FROM auditum_records
-               WHERE akousma_id=? OR EXISTS (SELECT 1 FROM json_each(logical_ids_json) WHERE value=?)""",
-            (rid, "urn:sfl:akousma:" + rid),
+               WHERE genesis_id=? OR akousma_id=? OR EXISTS (SELECT 1 FROM json_each(logical_ids_json) WHERE value=?)""",
+            (rid, rid, "urn:sfl:akousma:" + rid),
         ).fetchall()
+
+    def _remove_linked_archives(self, rows):
         for gid, digest in rows:
             self.conn.execute("DELETE FROM auditum_records WHERE genesis_id=?", (gid,))
             self.conn.defer_cleanup(self._archive_path(digest), "archive")
@@ -166,22 +202,81 @@ class ArchiveStore:
 
     def _record_history(self, summary, layers, approved):
         gid = summary["genesis_id"]
+        ids = {summary["akousma_id"], *(v.removeprefix("urn:sfl:akousma:") for v in summary["logical_ids"]
+                                        if v.startswith("urn:sfl:akousma:"))}
+        self.conn.executemany("INSERT OR IGNORE INTO auditum_identities VALUES (?,?)",
+                              [(gid, rid) for rid in ids if rid])
+        new_policy = False
         for lid, layer in layers.items():
             scope = layer.get("scope", "encounter")
             if layer["kind"] == "forgetting" and (gid, lid, scope) in approved:
                 targets = {key: layer[key] for key in (
                     "pruned_layer_ids", "pruned_media_sha256", "pruned_disclosure_ids")}
-                self.conn.execute("INSERT OR IGNORE INTO auditum_cuts VALUES (?,?,?,?)",
-                                  (gid, lid, scope, json.dumps(targets)))
+                inserted = self.conn.execute("INSERT OR IGNORE INTO auditum_cuts VALUES (?,?,?,?)",
+                                             (gid, lid, scope, json.dumps(targets)))
+                new_policy |= inserted.rowcount > 0
             if layer["kind"] == "governance" and layer["subtype"] == "media_release":
                 for receipt in layer["media_releases"]:
                     if receipt.get("revoked") and receipt["genesis_id"] == gid:
-                        self.conn.execute("INSERT OR IGNORE INTO auditum_revocations VALUES (?,?,?,?,?)",
-                                          (gid, lid, receipt["media_sha256"], receipt["audience"], layer["created_at"]))
+                        inserted = self.conn.execute(
+                            "INSERT OR IGNORE INTO auditum_revocations VALUES (?,?,?,?,?)",
+                            (gid, lid, receipt["media_sha256"], receipt["audience"], layer["created_at"]))
+                        new_policy |= inserted.rowcount > 0
         known = self.conn.execute("""SELECT layer_id FROM auditum_cuts WHERE genesis_id=?
                                     UNION SELECT layer_id FROM auditum_revocations WHERE genesis_id=?""", (gid, gid))
         if any(row[0] not in layers for row in known):
             raise ValueError("Stale Auditum snapshot loses authorized pruning or revocation history")
+
+        return new_policy
+
+    def _revocations(self, rid, digest, gid, now):
+        rows = self.conn.execute("""
+            SELECT r.genesis_id,r.layer_id,r.audience,r.created_at FROM auditum_revocations r
+            WHERE r.digest=? AND (r.genesis_id=? OR r.genesis_id IN
+                (SELECT genesis_id FROM auditum_identities WHERE akousma_id=?))
+        """, (digest, gid, rid))
+        return [(source, lid, dest) for source, lid, dest, at in rows if instant(at) <= instant(now)]
+
+    def media_revoked(self, akousma_id, digest, *, genesis_id=None, audience=None, for_export=False):
+        """Check all retained encounter bindings, including previous snapshots.
+
+        Reauthoring a fresh DAG cannot carry an earlier revocation or a causal
+        re-grant. Only the actual approved successor can supersede a revocation.
+        """
+        now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        affected = {(gid, dest) for gid, _, dest in self._revocations(
+            akousma_id, digest.removeprefix("sha256:"), genesis_id, now)
+                    if audience is None or dest == audience}
+        for gid, dest in affected:
+            if for_export or audience is None:
+                return True
+            try:
+                summary, _, _, layers, _ = self.verified_auditum(gid)
+            except (KeyError, ValueError):
+                return True
+            if dest not in self.media_authorization(summary, layers, digest.removeprefix("sha256:"), audience=dest)[0]:
+                return True
+        return False
+
+    def canonical_media_allowed(self, akousma_id, digest, *, audience=None):
+        """Keep imported media subject to the active grant on its source archive."""
+        digest = digest.removeprefix("sha256:")
+        if self.forgotten(akousma_id) or self.media_revoked(akousma_id, digest, audience=audience):
+            return False
+        binding = self.conn.execute(
+            "SELECT genesis_id,digest FROM auditum_materialized WHERE akousma_id=?", (akousma_id,)
+        ).fetchone()
+        if binding is None:
+            return True  # Original local capture, subject to the host's own retention rules.
+        if binding[1] != digest:
+            return False
+        try:
+            summary, _, _, layers, _ = self.verified_auditum(binding[0])
+        except (KeyError, ValueError):
+            return False
+        if not any(m.get("sha256") == digest and m["status"] == "embedded" for m in summary["media"]):
+            return False
+        return bool(self.media_authorization(summary, layers, digest, audience=audience)[0])
 
     def approve_auditum_media(self, archive_sha256, *, audience, receipt_ids=(), local_snapshot=False):
         """Host-only approval of exact bytes. Never derive approvals from imported declarations."""
@@ -189,7 +284,7 @@ class ArchiveStore:
             raise ValueError("Explicit audience and archive digest required")
         if local_snapshot and audience != "owner_local":
             raise ValueError("Local snapshot approval requires owner_local")
-        with self._archive_transaction():
+        with self.write_transaction():
             self.conn.execute("INSERT OR REPLACE INTO auditum_approvals VALUES (?,?,?,?)",
                               (archive_sha256, audience, json.dumps(sorted(set(receipt_ids))), int(local_snapshot)))
 
@@ -203,20 +298,24 @@ class ArchiveStore:
         ):
             return [], []
         now = (evaluation_time or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        from auditum.graph import instant
-        revoked = {r[0] for r in self.conn.execute(
-            "SELECT audience,created_at FROM auditum_revocations WHERE genesis_id=? AND digest=?", (gid, digest)
-        ) if instant(r[1]) <= instant(now)}
+        revocations = self._revocations(summary["akousma_id"], digest, gid, now)
+        revoked = {dest for _, _, dest in revocations}
         allowed = []
         for dest, approved, local in self.conn.execute(
             "SELECT audience,receipts,local_snapshot FROM auditum_approvals WHERE archive_sha256=? ORDER BY audience",
             (summary["archive_sha256"],),
         ):
-            if audience is not None and dest != audience:
+            if dest != audience and not (audience is None and local and dest == "owner_local"):
                 continue
-            if local and summary["projection"] == "full" and not revoked:
-                allowed.append(dest)
-            elif active(layers, gid, digest, {
+            if local:
+                if summary["projection"] == "full" and not revoked:
+                    allowed.append(dest)
+                continue
+            # A stale layer set must never satisfy an approval for an older
+            # snapshot. The upstream DAG evaluator checks causal supersession.
+            if any(source != gid or lid not in layers for source, lid, scope in revocations if scope == dest):
+                continue
+            if active(layers, gid, digest, {
                 "evaluation_time": now, "destination_audience": dest, "approved_receipts": json.loads(approved),
             }):
                 allowed.append(dest)
@@ -240,7 +339,37 @@ class ArchiveStore:
             raise KeyError("Archive changed while being read")
         return summary, path, container, layers, disclosures
 
-    def _admit_base(self, summary, container, layers, disclosures, raw, media_policy):
+    def _remember_overlay_base(self, record):
+        rid = record["akousma_id"]
+        targets = self.conn.execute(
+            "SELECT DISTINCT target_record_sha256 FROM record_overlays WHERE target_akousma_id=?", (rid,)
+        ).fetchall()
+        if not targets:
+            return
+        pins = {bridge.canonical_legacy_sha256(record), bridge._historical_sha256(record)}
+        for (digest,) in targets:
+            if digest in pins:
+                self._remember_target(rid, digest, bridge._target_fields(record))
+
+    def _remember_target(self, rid, digest, fields):
+        self.conn.execute("INSERT OR IGNORE INTO overlay_target_history VALUES (?,?,?)",
+                          (rid, digest, json.dumps(fields, sort_keys=True)))
+
+    def overlay_target_history(self, record, targets):
+        """Bind an old overlay to a record using only approved field transitions."""
+        current = {bridge.canonical_legacy_sha256(record), bridge._historical_sha256(record)}
+        history = {}
+        for digest, encoded in self.conn.execute(
+            "SELECT target_sha256,fields_json FROM overlay_target_history WHERE akousma_id=?",
+            (record["akousma_id"],),
+        ):
+            if digest in targets and digest not in current:
+                fields = json.loads(encoded)
+                bridge._verify_target(record, digest, fields)
+                history[digest] = fields
+        return history
+
+    def _admit_base(self, summary, container, layers, disclosures, raw, media_policy, audience):
         from . import OVERLAY_KINDS
         gid = summary["genesis_id"]
         profile = layers[gid].get("ext", {}).get(bridge.AUDITUM_AKOUSMA_PROFILE_ID)
@@ -258,6 +387,20 @@ class ArchiveStore:
                for d in layers[gid].get("legacy_digests", [])):
             pins.update(d["digest"] for d in layers[gid]["legacy_digests"]
                         if d["canonicalization"] == bridge.HISTORICAL_CANONICALIZATION)
+        source_fields = bridge._target_fields(rec)
+        target_history = {}
+        for binding in profile.get("disclosure_bindings", []):
+            if binding["target_field"] != "overlay.target_history":
+                continue
+            did = binding["disclosure_id"]
+            disc = disclosures.get(did)
+            if disc is None:
+                continue
+            if did not in layers[gid].get("disclosures", []) or disc["audience"] != "owner_local":
+                raise ValueError("Invalid overlay target disclosure")
+            for digest, fields in disc["payload"]["overlay_targets"].items():
+                bridge._verify_target(rec, digest, fields)
+                target_history[digest] = fields
         audio = rec.get("audio")
         pending = None
         if isinstance(audio, dict):
@@ -271,7 +414,7 @@ class ArchiveStore:
                 digest = media["sha256"]
                 if "content_hash" in audio and bridge._clean_sha256(audio["content_hash"]) != digest:
                     raise ValueError("Designated media digest mismatch")
-                if not self.media_authorization(summary, layers, digest)[0]:
+                if not self.media_authorization(summary, layers, digest, audience=audience)[0]:
                     raise PermissionError("No host-approved release for embedded media")
                 if "oida.spectral" in rec.get("extensions", {}) and media_policy is None:
                     raise PermissionError("Spectral recognition requires a local retention grant")
@@ -288,9 +431,12 @@ class ArchiveStore:
             raise ValueError("Canonical akousma identity conflict")
         for ov in bridge._extract_overlays_from_layers(layers, disclosures):
             oid = ov.pop("overlay_id")
-            if (ov["target_akousma_id"] != rid or ov["target_record_sha256"] not in pins
+            target = ov["target_record_sha256"]
+            if (ov["target_akousma_id"] != rid or (target not in pins and target not in target_history)
                     or ov["kind"] not in OVERLAY_KINDS or auditum.sha256_jcs(ov) != oid):
                 raise ValueError("Invalid overlay identity or target")
+            if target != bridge.canonical_legacy_sha256(rec):
+                self._remember_target(rid, target, target_history.get(target, source_fields))
             self.conn.execute("""INSERT OR IGNORE INTO record_overlays
                 (overlay_id,target_akousma_id,target_record_sha256,parent_overlay_ids,kind,created_at,
                  actor,reason,payload_json) VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -305,11 +451,12 @@ class ArchiveStore:
                 self.conn.defer_cleanup(path, "audio")
             if self.put_audio(data, ext=ext) != uri:
                 raise ValueError("Embedded audio digest mismatch")
+            self.conn.execute("INSERT INTO auditum_materialized VALUES (?,?,?)", (rid, gid, digest))
 
     def put_auditum(self, path_or_bytes, *, verify_signatures=False, import_akousma=False,
-                    approved_pruning=(), media_policy=None):
+                    approved_pruning=(), media_policy=None, audience=None):
         """Verify and admit one snapshot under a writer lock, preserving historical policy."""
-        with self._archive_transaction():
+        with self.write_transaction():
             if not isinstance(path_or_bytes, bytes) and Path(path_or_bytes).is_dir():
                 with tempfile.TemporaryDirectory() as tmp:
                     path = Path(tmp) / "input.auditum"
@@ -328,6 +475,8 @@ class ArchiveStore:
                 raise ValueError("Auditum has a forgetting receipt and cannot be resurrected")
             ids = {summary["akousma_id"], *(v.removeprefix("urn:sfl:akousma:") for v in summary["logical_ids"]
                                             if v.startswith("urn:sfl:akousma:"))}
+            ids.update(row[0] for row in self.conn.execute(
+                "SELECT akousma_id FROM auditum_identities WHERE genesis_id=?", (gid,)))
             if any(self.forgotten(i) for i in ids if i):
                 raise ValueError("Archive references a forgotten akousma")
             old = self.get_auditum(gid)
@@ -343,8 +492,7 @@ class ArchiveStore:
                 _, old_container, _ = bridge._open_container_any(prior)
                 old_layers, _ = bridge._extract_layers_and_disclosures(old_container)
                 self._record_history(old, old_layers, approved)
-            before = self.conn.total_changes
-            self._record_history(summary, layers, approved)
+            new_policy = self._record_history(summary, layers, approved)
             if old and old["archive_sha256"] != digest:
                 removed = self._auditum_tombstone_registry().get(gid, {}).get("pruned_layer_ids", [])
                 # Concurrent policy branches may introduce new revocations.
@@ -352,12 +500,25 @@ class ArchiveStore:
                 missing = set(old_layers) - set(layers) - set(removed)
                 policy_only = all(old_layers[lid].get("subtype") in ("media_release", "projection_receipt")
                                   for lid in missing)
-                if ((missing and not (policy_only and self.conn.total_changes > before))
+                if ((missing and not (policy_only and new_policy))
                         or set(old["logical_ids"]) - set(summary["logical_ids"])):
                     raise ValueError("Stale Auditum snapshot loses previous history")
                 self.conn.defer_cleanup(self._archive_path(old["archive_sha256"]), "archive")
+            # A verified withdrawal for a previously indexed object updates
+            # policy even when its canonical account cannot be materialized.
+            # Never replay a canonical import or attach bytes for this update.
+            known_media = {m.get("sha256") for m in old["media"]} if old else set()
+            revocation_update = any(
+                r.get("revoked") and r["media_sha256"] in known_media and r["genesis_id"] == gid
+                and not self.media_authorization(summary, layers, r["media_sha256"], audience=audience)[0]
+                for layer in layers.values() if layer.get("subtype") == "media_release"
+                for r in layer["media_releases"]
+            )
             if import_akousma and summary["is_sfl_akousma"]:
-                self._admit_base(summary, container, layers, disclosures, raw, media_policy)
+                if revocation_update:
+                    summary["canonical_admission"] = "revocation_only"
+                else:
+                    self._admit_base(summary, container, layers, disclosures, raw, media_policy, audience)
             dest = self._archive_path(digest)
             if not dest.exists():
                 self.conn.defer_cleanup(dest, "archive")
