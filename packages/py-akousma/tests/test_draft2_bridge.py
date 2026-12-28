@@ -951,3 +951,45 @@ def test_oversized_numbers_and_base_lineage_ranges_handled_safely(tmp_path: Path
 
     with pytest.raises(ValueError, match="source_time_range_ms"):
         bridge._validate_relation_ranges_in_payload({"type": "answers", "source_time_range_ms": [0, 10**400]})
+
+
+def test_split_key_value_private_entry_roundtrip_and_path_guard(tmp_path: Path) -> None:
+    """Split key/value private entries (e.g. {'key': 'location', 'value': ...}) isolate on
+    redacted export, restore losslessly on full export, and reject forged non-private value paths."""
+    from akousma import auditum_bridge as bridge
+
+    rec = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "asset_kv_priv", "content_hash": "e" * 64, "duration_seconds": 1.0},
+        extensions={
+            "capture": {"key": "location", "value": "retained-place"},
+            "extra": {"namespace": "private_note", "value": "retained-secret-note"},
+        },
+    )
+    full_out = tmp_path / "kv-full.auditum"
+    akousma_to_auditum(rec, output_path=full_out, target_projection="full", include_audio=False)
+    restored = auditum_to_akousma(full_out, verify_legacy_digest=True)
+    assert restored == rec
+    assert canonical_legacy_sha256(restored) == canonical_legacy_sha256(rec)
+
+    redacted_out = tmp_path / "kv-redacted.auditum"
+    akousma_to_auditum(
+        rec,
+        output_path=redacted_out,
+        target_projection="redacted",
+        include_audio=False,
+        local_only=False,
+    )
+    container = auditum.load_container(redacted_out)
+    blob = container.manifest_raw + b"".join(container.payloads.values())
+    assert b"retained-place" not in blob
+    assert b"retained-secret-note" not in blob
+
+    # Forged split 'value' disclosure targeting a non-private parent dict is rejected.
+    target_root: dict = {"extensions": {"public": {"key": "color"}}}
+    with pytest.raises(ValueError, match="Invalid private disclosure path"):
+        bridge._restore_private_entries(
+            target_root,
+            [{"path": ["extensions", "public", "value"], "value": "injected"}],
+        )

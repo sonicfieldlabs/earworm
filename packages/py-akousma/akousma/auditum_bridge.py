@@ -666,15 +666,16 @@ def _extract_private_entries(
 
 def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]) -> None:
     allowed_leaf_keys = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | _PRIVATE_ACCOUNT_KEYS
+    split_value_labels = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES
     private_root = _is_private_record_root(root) or blocks_untyped_prose(retained_covenant(root))
     for item in entries:
         path = item.get("path")
         val = item.get("value")
+        if not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path):
+            raise ValueError("Invalid private disclosure path")
         private_listening_path = (
-            isinstance(path, list)
-            and len(path) == 2
+            len(path) == 2
             and path[0] == "listening"
-            and isinstance(path[1], str)
             and isinstance(val, dict)
             and (
                 private_root
@@ -683,22 +684,18 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             )
         )
         private_auditum_listening_path = (
-            isinstance(path, list)
-            and len(path) == 3
+            len(path) == 3
             and path[0] == "auditum"
             and path[1] == "listenings"
             and path[2].isdecimal()
             and isinstance(val, dict)
         )
+        is_split_value = path[-1] == "value" and not private_listening_path
         if (
-            not isinstance(path, list)
-            or not path
-            or not all(isinstance(k, str) for k in path)
-            or (
-                path[-1] not in allowed_leaf_keys
-                and not private_listening_path
-                and not private_auditum_listening_path
-            )
+            path[-1] not in allowed_leaf_keys
+            and not private_listening_path
+            and not private_auditum_listening_path
+            and not is_split_value
         ):
             raise ValueError("Invalid private disclosure path")
         cur: Any = root
@@ -706,6 +703,9 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
         for seg in path[:-1]:
             if isinstance(cur, dict):
                 if seg not in cur:
+                    if is_split_value:
+                        ok = False
+                        break
                     cur[seg] = {}
                 cur = cur[seg]
             elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
@@ -713,6 +713,14 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             else:
                 ok = False
                 break
+        if is_split_value:
+            if not ok or not isinstance(cur, dict) or not any(
+                isinstance(cur.get(key), str) and cur[key] in split_value_labels
+                for key in ("key", "namespace")
+            ):
+                raise ValueError("Invalid private disclosure path")
+            cur["value"] = deepcopy(val)
+            continue
         if ok:
             if private_auditum_listening_path and isinstance(cur, list):
                 idx = int(path[-1])
