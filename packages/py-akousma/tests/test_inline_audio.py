@@ -49,20 +49,71 @@ def test_inline_audio_labels_and_detached_values():
 
 @pytest.mark.parametrize("header", [
     b"RIFF\x10\x00\x00\x00WAVE", b"fLaC", b"OggS", b"ID3", b"FORM1234AIFF", b"FORM1234AIFC", b"caff",
-    b"\x1a\x45\xdf\xa3", b"#!AMR\n", bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"),
-    *(bytes([255, second]) for second in (0xfb, 0xf3, 0xf2, 0xf1, 0xf9)),
+    b"\x1a\x45\xdf\xa3", b"#!AMR\n", b".snd", b"wvpk", b"MAC ",
+    bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"),
+    bytes.fromhex("726966662e91cf11a5d628db04c10000"),
+    # All ISO MPEG Audio (MPEG 1/2/2.5, Layers I/II/III, CRC & non-CRC) and ADTS AAC headers.
+    *(bytes([255, second]) for second in (
+        0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7,
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7,
+        0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+    )),
+    b"\xff\xff\x90\x00",
     *(b"\x00\x00\x00\x18ftyp" + brand for brand in (
-        b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"qt  ", b"3gp4",
+        b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2", b"qt  ", b"3gp4", b"3g2a",
     )),
 ])
 def test_arbitrary_keys_and_lists_use_decoded_media_headers(header):
-    data = header + b"\xfb\xff" * 40
+    data = header + b"\x90\x00" + b"\xab\xcd" * 40
     for encode in (base64.b64encode, base64.urlsafe_b64encode):
         text = encode(data).decode()
+        unpadded = text.rstrip("=")
         wrapped = " \r\n".join(text[i:i + 5] for i in range(0, len(text), 5))
-        for candidate in (text, text.rstrip("="), wrapped, wrapped.rstrip("=")):
+        wrapped_unpadded = " \r\n".join(unpadded[i:i + 5] for i in range(0, len(unpadded), 5))
+        for candidate in (text, unpadded, wrapped, wrapped_unpadded):
             assert bridge.is_inline_audio_entry("misc", candidate)
             assert bridge.has_inline_audio_payload({"unrelated": [candidate]})
+
+
+def test_mp3_mpeg25_and_crc_variants_excluded_from_metadata_exports(tmp_path):
+    # Untagged MPEG-2.5 Layer III (FF E3, 8 kHz) and MPEG-1 Layer III CRC (FF FA).
+    mp3_mpeg25 = b"\xff\xe3\x18\xc4" + b"\x00" * 68
+    mp3_crc = b"\xff\xfa\x90\x00" + b"\x00" * 68
+    for name, raw in (("mpeg25", mp3_mpeg25), ("mpeg1_crc", mp3_crc)):
+        digest = hashlib.sha256(raw).hexdigest()
+        b64_url = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+        b64_std = base64.b64encode(raw).decode()
+        with AkousmataStore(tmp_path / name) as store:
+            record = new_akousma(
+                audio={"asset_id": name, "uri": store.put_audio(raw, ext="mp3"), "content_hash": digest},
+                originating_app="oida",
+            )
+            record["created_at"] = "2020-01-01T00:00:00Z"
+            record["provenance"]["consent_status"] = "owned"
+            record["extensions"]["capture"] = {"blob_url": b64_url, "blob_std": b64_std, "rate": 8000}
+            rid = store.put(record)
+            bundle = tmp_path / f"{name}-grant"
+            options = {"media_release_audience": "research", "media_release_authority": "owner"}
+            store.export_record_as_auditum(rid, bundle, **options)
+            grant = store.put_auditum(bundle)
+            store.approve_auditum_media(grant["archive_sha256"], audience="research", receipt_ids=grant["head_ids"])
+            auditum.append_layer(bundle, {
+                "kind": "governance", "subtype": "media_release", "authority": "owner",
+                "media_releases": [{
+                    "genesis_id": grant["genesis_id"], "media_sha256": digest, "audience": "research",
+                    "authorized_by": "owner", "basis": "withdrawn", "revoked": True,
+                }],
+            }, created_at="2020-01-02T00:00:00Z")
+            store.put_auditum(bundle)
+            for projection in ("full", "redacted", "absent"):
+                out = tmp_path / f"{name}-{projection}.auditum"
+                store.export_record_as_auditum(rid, out, include_audio=False, target_projection=projection, **options)
+                container = auditum.load_container(out)
+                contents = b"".join(container.payloads.values())
+                assert b64_url.encode() not in contents and b64_std.encode() not in contents
+                layers, _ = bridge._extract_layers_and_disclosures(container)
+                profile = layers[container.manifest["genesis_id"]]["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+                assert profile["extensions"]["capture"] == {"rate": 8000}
 
 
 def test_normal_metadata_and_invalid_encodings_are_not_audio():
@@ -79,7 +130,8 @@ def test_normal_metadata_and_invalid_encodings_are_not_audio():
         "ids": ["SUQz", "UklGR", "GkXfo", "data:video/webmaster", "data:application/oggish"],
     }
     for raw in (b"RIFF0123WEBP" + bytes(32), b"FORM1234ILBM" + bytes(32), b"1234ftypavif" + bytes(32),
-                b"OggS" + bytes(11), b"ID3", b"\xff\xf1", b"\x1a\x45\xdf\xa3" + bytes(10)):
+                b"OggS" + bytes(11), b"ID3", b"\xff\xf1", b"\x1a\x45\xdf\xa3" + bytes(10),
+                b"\xff" * 32, b"\xff\xe9\x90\x00" + bytes(32), b"\xff\xe0\x90\x00" + bytes(32)):
         ordinary["ids"].append(base64.b64encode(raw).decode())
     valid = base64.b64encode(_WEBM).decode()
     ordinary["ids"].extend([valid[:64] + "!", valid[:64] + "a", valid[:64] + "=junk", valid + "==="])

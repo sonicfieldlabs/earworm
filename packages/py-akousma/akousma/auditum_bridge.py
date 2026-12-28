@@ -285,12 +285,19 @@ _AUDIO_FIELD = re.compile(
 )
 _INLINE_AUDIO = re.compile(r"data:(?:audio/|(?:video/webm|application/ogg)(?=[;,\s]|$))", re.IGNORECASE)
 _BASE64_URI = re.compile(r"^\s*data:[^,\s]*;base64,", re.IGNORECASE)
-_BASE64 = re.compile(r"[a-zA-Z0-9+/_-]+={0,2}")
+_BASE64_STD = re.compile(r"[a-zA-Z0-9+/]+={0,2}")
+_BASE64_URL = re.compile(r"[a-zA-Z0-9_-]+={0,2}")
 _MEDIA_SIGNATURES = (
-    b"fLaC", b"OggS", b"OpusHead", b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xf1", b"\xff\xf9",
-    b"\x1a\x45\xdf\xa3", b"caff", b"#!AMR\n", b"#!AMR-WB\n", bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"),
+    b"fLaC", b"OggS", b"OpusHead", b"ID3",
+    b"\x1a\x45\xdf\xa3", b"caff", b"#!AMR\n", b"#!AMR-WB\n",
+    b".snd", b"wvpk", b"MAC ", b"Creative Voice File\x1a",
+    bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"),
+    bytes.fromhex("726966662e91cf11a5d628db04c10000"),
 )
-_MEDIA_BRANDS = {b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"qt  ", b"alac"}
+_MEDIA_BRANDS = {
+    b"M4A ", b"M4B ", b"M4P ", b"mp41", b"mp42", b"isom", b"iso2",
+    b"qt  ", b"alac", b"f4a ", b"f4b ",
+}
 
 
 def _audio_field(key, value=None):
@@ -304,14 +311,32 @@ def _audio_field(key, value=None):
     )
 
 
+def _is_mpeg_or_adts_header(prefix: bytes) -> bool:
+    if len(prefix) < 16 or prefix[0] != 0xFF or (prefix[1] & 0xE0) != 0xE0:
+        return False
+    b1, b2 = prefix[1], prefix[2]
+    version_id = (b1 >> 3) & 0x03  # 0=MPEG-2.5, 1=reserved, 2=MPEG-2, 3=MPEG-1
+    layer = (b1 >> 1) & 0x03       # 0=ADTS (for MPEG-2/4), 1=III, 2=II, 3=I
+    if version_id == 1:
+        return False
+    if layer == 0:
+        # ADTS AAC: 12-bit syncword 0xFFF (version_id in {2, 3}) -> FF F0/F1/F8/F9
+        return version_id in (2, 3)
+    # MPEG-1 Layer I non-CRC (FF FF): require non-0xFF third byte to avoid all-0xFF fill.
+    if b1 == 0xFF and b2 == 0xFF:
+        return False
+    return True
+
+
 def _media_header(prefix: bytes) -> bool:
     if len(prefix) < 16:
         return False
     return (
         prefix.startswith(_MEDIA_SIGNATURES)
+        or _is_mpeg_or_adts_header(prefix)
         or (prefix[:4] in (b"RIFF", b"RIFX", b"RF64", b"BW64") and prefix[8:12] == b"WAVE")
         or (prefix[:4] == b"FORM" and prefix[8:12] in (b"AIFF", b"AIFC"))
-        or (prefix[4:8] == b"ftyp" and (prefix[8:12] in _MEDIA_BRANDS or prefix[8:11] == b"3gp"))
+        or (prefix[4:8] == b"ftyp" and (prefix[8:12] in _MEDIA_BRANDS or prefix[8:11] in (b"3gp", b"3g2")))
     )
 
 
@@ -330,15 +355,29 @@ def _audio_string(value):
     prefix = value[:64]
     if re.search(r"\s", prefix):
         prefix = "".join(islice((c for c in value if not c.isspace()), 64))
+    has_std = "+" in prefix or "/" in prefix
+    has_url = "-" in prefix or "_" in prefix
+    if has_std and has_url:
+        return False
+    padded = prefix + "=" * (-len(prefix) % 4)
     try:
-        header = base64.b64decode(prefix + "=" * (-len(prefix) % 4), altchars=b"-_", validate=True)
+        header = (
+            base64.b64decode(padded, altchars=b"-_", validate=True)
+            if has_url
+            else base64.b64decode(padded, validate=True)
+        )
     except (ValueError, binascii.Error):
         return False
     if not _media_header(header):
         return False
     token = re.sub(r"\s+", "", value)
-    return (len(token) % 4 != 1 and (not token.endswith("=") or len(token) % 4 == 0)
-            and bool(_BASE64.fullmatch(token)))
+    if len(token) % 4 == 1 or (token.endswith("=") and len(token) % 4 != 0):
+        return False
+    if has_url:
+        return bool(_BASE64_URL.fullmatch(token))
+    if has_std:
+        return bool(_BASE64_STD.fullmatch(token))
+    return bool(_BASE64_STD.fullmatch(token) or _BASE64_URL.fullmatch(token))
 
 
 def is_inline_audio_entry(key: str, value: Any) -> bool:
