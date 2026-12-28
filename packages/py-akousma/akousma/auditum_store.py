@@ -731,12 +731,18 @@ class ArchiveStore:
             bridge.canonical_legacy_sha256(record),
             bridge._historical_sha256(record),
         }
-        expected_pins = set(current_pins)
-        for (digest,) in self.conn.execute(
-            "SELECT target_sha256 FROM overlay_target_history WHERE akousma_id=?",
+        history_pins: dict[str, dict] = {}
+        for digest, fields_json in self.conn.execute(
+            "SELECT target_sha256, fields_json FROM overlay_target_history WHERE akousma_id=?",
             (akousma_id,),
         ):
-            expected_pins.add(digest)
+            try:
+                fields = json.loads(fields_json)
+                bridge._verify_target(record, digest, fields)
+                history_pins[digest] = fields
+            except (ValueError, TypeError, json.JSONDecodeError):
+                continue
+        expected_pins = current_pins | history_pins.keys()
 
         best = None
         offset = 0
@@ -755,7 +761,7 @@ class ArchiveStore:
                 if not gid or not entry.get("is_sfl_akousma"):
                     continue
                 try:
-                    summary, _, _, layers, _ = self.verified_auditum(gid)
+                    summary, _, container, layers, disclosures = self.verified_auditum(gid)
                 except (KeyError, ValueError, OSError):
                     continue
                 genesis_layer = layers.get(gid)
@@ -768,15 +774,31 @@ class ArchiveStore:
                     or bridge.validate_auditum_akousma_profile(profile)
                 ):
                     continue
-                digests = {
-                    profile.get("legacy_source_sha256"),
-                    *(
-                        d.get("digest")
-                        for d in (genesis_layer.get("legacy_digests") or [])
-                        if isinstance(d, dict)
-                    ),
+                # Verify cryptographic legacy digest reconstruction against the archive bytes
+                # so tampered snapshots claiming the same source digest are rejected fail-closed.
+                try:
+                    reconstructed = bridge._decode_akousma(container, verify_legacy_digest=True)
+                except (ValueError, TypeError, KeyError, auditum.AuditumError):
+                    continue
+                if reconstructed.get("akousma_id") != akousma_id:
+                    continue
+                reconstructed_pins = {
+                    bridge.canonical_legacy_sha256(reconstructed),
+                    bridge._historical_sha256(reconstructed),
                 }
-                if not (digests & expected_pins):
+                if not (reconstructed_pins & expected_pins):
+                    continue
+                # Reject forged SFL overlays carrying invalid overlay_id or foreign target.
+                try:
+                    extracted_overlays = bridge._extract_overlays_from_layers(layers, disclosures)
+                    invalid_overlay = any(
+                        ov.get("target_akousma_id") != akousma_id
+                        or auditum.sha256_jcs({k: v for k, v in ov.items() if k != "overlay_id"}) != ov.get("overlay_id")
+                        for ov in extracted_overlays
+                    )
+                except (ValueError, TypeError, KeyError, auditum.AuditumError):
+                    continue
+                if invalid_overlay:
                     continue
                 epoch = datetime.min.replace(tzinfo=timezone.utc)
                 try:
@@ -793,7 +815,7 @@ class ArchiveStore:
                                 latest_layer_ts = parsed
                         except Exception:
                             pass
-                sort_key = (bool(digests & current_pins), latest_layer_ts, created_ts, gid)
+                sort_key = (bool(reconstructed_pins & current_pins), latest_layer_ts, created_ts, gid)
                 if best is None or sort_key > best[0]:
                     best = (sort_key, summary)
             if len(rows) < batch_size:

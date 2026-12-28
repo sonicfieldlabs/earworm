@@ -465,12 +465,45 @@ def _restore_inline_audio(record, entries):
 
 
 _PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted"})
+_PRIVATE_ACCOUNT_KEYS = frozenset({
+    "notes", "note", "place", "listener_id", "actor", "attributed_to",
+    "summary", "subject", "heard_at", "listener_name",
+    "listening_mode", "akouo_mode", "mode", "modes", "apparatus",
+    "input_rendition", "telemetry", "listening_profile", "reading_convention",
+    "orientation_sha256", "context_policy", "context_layer_ids", "context_listening_ids",
+    "claim_permissions", "listening_claims", "view",
+    "provider_id", "model_id", "requested_model_id", "deployment_id", "revision",
+    "runtime_backend", "weights_sha256", "input_sha256", "prompt_sha256", "aperture_hz",
+    "prompt", "caption", "brief", "main_reading", "device", "capture_conditions",
+    "embedding", "embedding_vector", "embeddings",
+})
 _VALID_REPRESENTATION_FORMS = frozenset({
     "waveform", "spectrogram", "mel_spectrogram", "transcript", "features", "symbolic", "other",
 })
 _VALID_BINDING_BASES = frozenset({"verified", "unknown"})
 _VALID_TELEMETRY_STATUSES = frozenset({"complete", "abstained", "failed", "cancelled"})
 _MAX_SAFE_INT = 9007199254740991
+
+
+def _safe_nonneg_float(
+    value: Any,
+    *,
+    scale: float = 1.0,
+    ndigits: int | None = None,
+) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        out = float(value) * scale
+    except OverflowError:
+        return None
+    if not math.isfinite(out) or out < 0.0:
+        return None
+    if ndigits is not None:
+        out = round(out, ndigits)
+        if not math.isfinite(out) or out < 0.0:
+            return None
+    return out
 
 
 def _is_private_or_restricted_scope(obj: Any) -> bool:
@@ -481,6 +514,19 @@ def _is_private_or_restricted_scope(obj: Any) -> bool:
         if isinstance(val, str) and val.strip().lower() in _PRIVATE_SCOPE_VALUES:
             return True
     return obj.get("private") is True or obj.get("restricted") is True
+
+
+def _is_private_record_root(record: Any) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if _is_private_or_restricted_scope(record):
+        return True
+    app = (record.get("extensions") or {}).get("akousmata.app")
+    human = app.get("human_record") if isinstance(app, dict) else None
+    if _is_private_or_restricted_scope(app) or _is_private_or_restricted_scope(human):
+        return True
+    manual = bool(human) or "human.note" in (record.get("listening") or {})
+    return manual and blocks_untyped_prose(retained_covenant(record))
 
 
 def _is_private_namespace(ns: str, entry: Any) -> bool:
@@ -496,19 +542,48 @@ def _is_private_namespace(ns: str, entry: Any) -> bool:
     return isinstance(payload, dict) and _is_private_or_restricted_scope(payload)
 
 
+def _is_private_listening_item(
+    item: Any,
+    private_namespaces: set[str] | frozenset[str],
+    private_account: bool = False,
+) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if private_account or _is_private_or_restricted_scope(item):
+        return True
+    ns = item.get("report_namespace")
+    if isinstance(ns, str) and (ns in private_namespaces or _is_private_namespace(ns, {})):
+        return True
+    return False
+
+
+def _overlay_has_private_scope(
+    obj: Any,
+    private_namespaces: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    if isinstance(obj, dict):
+        if _is_private_or_restricted_scope(obj):
+            return True
+        for ns_key in ("namespace", "report_namespace", "key"):
+            ns_val = obj.get(ns_key)
+            if isinstance(ns_val, str) and (
+                ns_val in private_namespaces
+                or ns_val in _PRIVATE_FIELD_NAMES
+                or ns_val.startswith(("_private", "private."))
+            ):
+                return True
+        return any(_overlay_has_private_scope(v, private_namespaces) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_overlay_has_private_scope(item, private_namespaces) for item in obj)
+    return False
+
+
 def _valid_range_pair(value: Any) -> tuple[float, float] | None:
     if not isinstance(value, list) or len(value) != 2:
         return None
-    start, end = value
-    if (
-        isinstance(start, bool)
-        or isinstance(end, bool)
-        or not isinstance(start, (int, float))
-        or not isinstance(end, (int, float))
-    ):
-        return None
-    s, e = float(start), float(end)
-    if not (math.isfinite(s) and math.isfinite(e) and 0.0 <= s <= e):
+    s = _safe_nonneg_float(value[0])
+    e = _safe_nonneg_float(value[1])
+    if s is None or e is None or s > e:
         return None
     return s, e
 
@@ -534,20 +609,20 @@ def _extract_private_entries(
     path: list[str],
     extracted: list[dict[str, Any]],
     private_account: bool = False,
+    private_namespaces: set[str] | frozenset[str] = frozenset(),
 ) -> Any:
     """Recursively strip private keys (e.g. _private_answers) into an isolated list."""
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             here = [*path, k]
-            private_listening_ns = (path == ["listening"] and _is_private_namespace(k, v))
+            private_listening_ns = (
+                path == ["listening"] and _is_private_namespace(k, v)
+            )
             sensitive = (
                 k in _PRIVATE_FIELD_NAMES or k in _LOCATION_FIELD_NAMES
                 or private_listening_ns
-                or (private_account and k in {
-                    "notes", "note", "place", "listener_id", "actor", "attributed_to",
-                    "summary", "subject", "heard_at", "listener_name",
-                })
+                or (private_account and k in _PRIVATE_ACCOUNT_KEYS)
                 or (k == "note" and path and path[-1] == "covenant")
                 or (k == "value" and any(obj.get(key) in _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES
                     for key in ("key", "namespace") if isinstance(obj.get(key), str)))
@@ -555,35 +630,76 @@ def _extract_private_entries(
             if k == "covenant":
                 if isinstance(v, dict):
                     safe = {key: val for key, val in v.items() if key in _COVENANT_SAFE_KEYS or key == "note"}
-                    cleaned[k] = _extract_private_entries(safe, here, extracted, private_account)
+                    cleaned[k] = _extract_private_entries(
+                        safe, here, extracted, private_account, private_namespaces
+                    )
                 continue
             if sensitive:
                 extracted.append({"path": here, "value": deepcopy(v)})
             else:
-                cleaned[k] = _extract_private_entries(v, here, extracted, private_account)
+                cleaned[k] = _extract_private_entries(
+                    v, here, extracted, private_account, private_namespaces
+                )
         return cleaned
     if isinstance(obj, list):
-        return [_extract_private_entries(item, [*path, str(i)], extracted, private_account)
-                for i, item in enumerate(obj)]
+        if path == ["auditum", "listenings"]:
+            out_list: list[Any] = []
+            for i, item in enumerate(obj):
+                if _is_private_listening_item(item, private_namespaces, private_account):
+                    extracted.append({"path": [*path, str(i)], "value": deepcopy(item)})
+                    out_list.append({})
+                else:
+                    out_list.append(
+                        _extract_private_entries(
+                            item, [*path, str(i)], extracted, private_account, private_namespaces
+                        )
+                    )
+            return out_list
+        return [
+            _extract_private_entries(
+                item, [*path, str(i)], extracted, private_account, private_namespaces
+            )
+            for i, item in enumerate(obj)
+        ]
     return deepcopy(obj)
 
 
 def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]) -> None:
-    allowed_leaf_keys = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | {
-        "value", "note", "notes", "place", "actor", "attributed_to", "listener_id",
-        "summary", "subject", "heard_at", "listener_name",
-    }
+    allowed_leaf_keys = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | _PRIVATE_ACCOUNT_KEYS
+    private_root = _is_private_record_root(root) or blocks_untyped_prose(retained_covenant(root))
     for item in entries:
         path = item.get("path")
+        val = item.get("value")
         private_listening_path = (
             isinstance(path, list)
             and len(path) == 2
             and path[0] == "listening"
             and isinstance(path[1], str)
-            and _is_private_namespace(path[1], item.get("value"))
+            and isinstance(val, dict)
+            and (
+                private_root
+                or _is_private_namespace(path[1], val)
+                or blocks_untyped_prose(retained_covenant({"listening": {path[1]: val}}))
+            )
         )
-        if (not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path)
-                or (path[-1] not in allowed_leaf_keys and not private_listening_path)):
+        private_auditum_listening_path = (
+            isinstance(path, list)
+            and len(path) == 3
+            and path[0] == "auditum"
+            and path[1] == "listenings"
+            and path[2].isdecimal()
+            and isinstance(val, dict)
+        )
+        if (
+            not isinstance(path, list)
+            or not path
+            or not all(isinstance(k, str) for k in path)
+            or (
+                path[-1] not in allowed_leaf_keys
+                and not private_listening_path
+                and not private_auditum_listening_path
+            )
+        ):
             raise ValueError("Invalid private disclosure path")
         cur: Any = root
         ok = True
@@ -597,8 +713,13 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             else:
                 ok = False
                 break
-        if ok and isinstance(cur, dict):
-            cur[path[-1]] = deepcopy(item["value"])
+        if ok:
+            if private_auditum_listening_path and isinstance(cur, list):
+                idx = int(path[-1])
+                if idx < len(cur) and cur[idx] == {}:
+                    cur[idx] = deepcopy(val)
+            elif isinstance(cur, dict):
+                cur[path[-1]] = deepcopy(val)
 
 
 def _target_fields(record):
@@ -933,9 +1054,9 @@ def _enrich_observation_metadata(
                 if type(esamp) is int and 1 <= esamp <= _MAX_SAFE_INT:
                     rend["end_sample"] = esamp
                 for k in ("start_ms", "end_ms"):
-                    v = raw_rend.get(k)
-                    if type(v) in (int, float) and math.isfinite(float(v)) and float(v) >= 0.0:
-                        rend[k] = float(v)
+                    val = _safe_nonneg_float(raw_rend.get(k))
+                    if val is not None:
+                        rend[k] = val
                 if isinstance(raw_rend.get("transformations"), list):
                     tr = [x.strip()[:256] for x in raw_rend["transformations"] if isinstance(x, str) and x.strip()]
                     if tr:
@@ -950,12 +1071,12 @@ def _enrich_observation_metadata(
                 ch = view.get("channels")
                 if type(ch) is int and 1 <= ch <= 256:
                     rend["channels"] = ch
-                ssec = view.get("start_seconds")
-                if type(ssec) in (int, float) and math.isfinite(float(ssec)) and float(ssec) >= 0.0:
-                    rend["start_ms"] = round(float(ssec) * 1000.0, 3)
-                esec = view.get("end_seconds")
-                if type(esec) in (int, float) and math.isfinite(float(esec)) and float(esec) >= 0.0:
-                    rend["end_ms"] = round(float(esec) * 1000.0, 3)
+                s_ms = _safe_nonneg_float(view.get("start_seconds"), scale=1000.0, ndigits=3)
+                if s_ms is not None:
+                    rend["start_ms"] = s_ms
+                e_ms = _safe_nonneg_float(view.get("end_seconds"), scale=1000.0, ndigits=3)
+                if e_ms is not None:
+                    rend["end_ms"] = e_ms
                 if isinstance(view.get("transformations"), list):
                     tr = [x.strip()[:256] for x in view["transformations"] if isinstance(x, str) and x.strip()]
                     if tr:
@@ -1052,9 +1173,9 @@ def _enrich_observation_metadata(
             if isinstance(tel_status, str) and tel_status in _VALID_TELEMETRY_STATUSES:
                 tel_out: dict[str, Any] = {"status": tel_status}
                 for nk in ("latency_ms", "cost_usd"):
-                    v = tel_in.get(nk)
-                    if type(v) in (int, float) and math.isfinite(float(v)) and float(v) >= 0.0:
-                        tel_out[nk] = float(v)
+                    val = _safe_nonneg_float(tel_in.get(nk))
+                    if val is not None:
+                        tel_out[nk] = val
                 for ik in ("input_tokens", "output_tokens"):
                     v = tel_in.get(ik)
                     if type(v) is int and 0 <= v <= _MAX_SAFE_INT:
@@ -1107,9 +1228,9 @@ def _extract_observation_tiers(
                             "label": claim["statement"].strip()[:1024],
                             "basis": basis,
                         }
-                        if isinstance(claim.get("confidence"), (int, float)) and not isinstance(claim["confidence"], bool):
-                            if 0.0 <= float(claim["confidence"]) <= 1.0:
-                                ev["confidence"] = float(claim["confidence"])
+                        conf = _safe_nonneg_float(claim.get("confidence"))
+                        if conf is not None and conf <= 1.0:
+                            ev["confidence"] = conf
                         events.append(ev)
                     elif isinstance(claim, str) and claim.strip():
                         events.append({"label": claim.strip()[:1024], "basis": basis})
@@ -1194,6 +1315,7 @@ def _prepare_overlay_disclosures(
     record_authority: str,
     fallback_created_at: str,
     private_account: bool = False,
+    private_namespaces: set[str] | frozenset[str] = frozenset(),
     keep_inline_audio: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract sensitive overlay payload fields into Merkle-isolated owner_local disclosures."""
@@ -1236,11 +1358,16 @@ def _prepare_overlay_disclosures(
             "target_field": target_field,
         })
 
-    if private_account or inline or _contains_features(raw_payload):
-        # The actor, reason and free-form edits may each identify the listener.
-        # Keep the whole body together so an owner can verify the original id.
-        _restore_private_entries(sanitized_payload, location_entries + private_entries)
-        body = {"payload": sanitized_payload, "actor": overlay.get("actor", "local-curator")}
+    overlay_is_private = (
+        private_account
+        or _is_private_or_restricted_scope(overlay)
+        or _overlay_has_private_scope(raw_payload, private_namespaces)
+        or (overlay.get("kind") == "relisten" and bool(private_entries))
+    )
+    if overlay_is_private or inline or _contains_features(raw_payload):
+        # The actor, reason, model metadata and free-form edits may each identify
+        # the listener or private pass. Isolate the whole body in owner_local.
+        body = {"payload": deepcopy(raw_payload), "actor": overlay.get("actor", "local-curator")}
         if "reason" in overlay:
             body["reason"] = overlay["reason"]
         _add_overlay_disc("private_note", "overlay.private_body", "private_body", [body])
@@ -1407,16 +1534,30 @@ def akousma_to_auditum(
         raise ValueError("Export metadata must not carry inline audio")
     if store is not None and store.forgotten(record["akousma_id"]):
         raise ValueError("Cannot export a forgotten akousma")
-    record, inline_audio = _split_inline_audio(record)
-    location = record.pop("location", None)
-    record = _extract_private_entries(record, [], private_entries, private_account)
-    sanitized_record = record
+    lineage_relations = (original.get("lineage") or {}).get("relations")
+    if lineage_relations is not None:
+        _validate_relation_ranges_in_payload(lineage_relations)
+    orig_listening = record.get("listening") if isinstance(record.get("listening"), dict) else {}
+    private_namespaces = {
+        ns for ns, entry in orig_listening.items()
+        if _is_private_namespace(ns, entry)
+    }
     restrict_public_enrichment = (
         private_account
-        or _is_private_or_restricted_scope(sanitized_record)
+        or _is_private_or_restricted_scope(record)
         or _is_private_or_restricted_scope(app)
         or _is_private_or_restricted_scope(human)
     )
+    record, inline_audio = _split_inline_audio(record)
+    location = record.pop("location", None)
+    record = _extract_private_entries(
+        record,
+        [],
+        private_entries,
+        private_account=restrict_public_enrichment,
+        private_namespaces=private_namespaces,
+    )
+    sanitized_record = record
     # Scan before deriving the profile, observation tiers or public metadata.
     offloaded_records = []
     feature_blobs = {}
@@ -1505,13 +1646,7 @@ def akousma_to_auditum(
         else:
             actual_sha = declared_sha
 
-        duration_ms = (
-            float(audio["duration_seconds"]) * 1000.0
-            if isinstance(audio.get("duration_seconds"), (int, float))
-            and not isinstance(audio.get("duration_seconds"), bool)
-            and float(audio["duration_seconds"]) >= 0
-            else None
-        )
+        duration_ms = _safe_nonneg_float(audio.get("duration_seconds"), scale=1000.0)
 
         effective_status = media_status
         if effective_status is None:
@@ -1558,8 +1693,9 @@ def akousma_to_auditum(
             }
             if duration_ms is not None:
                 ext_entry["duration_ms"] = duration_ms
-            if isinstance(audio.get("sample_rate"), (int, float)) and not isinstance(audio["sample_rate"], bool) and audio["sample_rate"] > 0:
-                ext_entry["sample_rate_hz"] = audio["sample_rate"]
+            sr_val = _safe_nonneg_float(audio.get("sample_rate"))
+            if sr_val is not None and sr_val > 0.0:
+                ext_entry["sample_rate_hz"] = sr_val
             if isinstance(audio.get("channels"), int) and not isinstance(audio["channels"], bool) and audio["channels"] >= 1:
                 ext_entry["channels"] = audio["channels"]
             media_entries.append(ext_entry)
@@ -1655,13 +1791,14 @@ def akousma_to_auditum(
     )[:2048]
     capture_apparatus: dict[str, Any] | None = None
     cap_dict: dict[str, Any] = {}
-    if isinstance(prov.get("device"), str) and prov["device"]:
+    if not restrict_public_enrichment and isinstance(prov.get("device"), str) and prov["device"]:
         cap_dict["device"] = prov["device"][:256]
-    if audio and isinstance(audio.get("sample_rate"), (int, float)) and not isinstance(audio["sample_rate"], bool) and audio["sample_rate"] > 0:
-        cap_dict["sample_rate_hz"] = audio["sample_rate"]
+    cap_sr = _safe_nonneg_float(audio.get("sample_rate")) if audio else None
+    if cap_sr is not None and cap_sr > 0.0:
+        cap_dict["sample_rate_hz"] = cap_sr
     if audio and isinstance(audio.get("channels"), int) and not isinstance(audio["channels"], bool) and audio["channels"] >= 1:
         cap_dict["channels"] = audio["channels"]
-    if isinstance(prov.get("capture_conditions"), str) and prov["capture_conditions"]:
+    if not restrict_public_enrichment and isinstance(prov.get("capture_conditions"), str) and prov["capture_conditions"]:
         cap_dict["notes"] = prov["capture_conditions"][:2048]
     if cap_dict:
         capture_apparatus = cap_dict
@@ -1683,7 +1820,8 @@ def akousma_to_auditum(
                 ov,
                 record_authority=record_authority,
                 fallback_created_at=created_at,
-                private_account=private_account,
+                private_account=restrict_public_enrichment,
+                private_namespaces=private_namespaces,
                 keep_inline_audio=keep_inline_audio,
             ),
         )
@@ -1740,10 +1878,12 @@ def akousma_to_auditum(
         if media_files and audio:
             for m_item in manifest["media"]:
                 if m_item["id"] == "m0" and m_item["status"] == "embedded":
-                    if isinstance(audio.get("duration_seconds"), (int, float)) and not isinstance(audio["duration_seconds"], bool) and audio["duration_seconds"] >= 0:
-                        m_item["duration_ms"] = float(audio["duration_seconds"]) * 1000.0
-                    if isinstance(audio.get("sample_rate"), (int, float)) and not isinstance(audio["sample_rate"], bool) and audio["sample_rate"] > 0:
-                        m_item["sample_rate_hz"] = audio["sample_rate"]
+                    emb_dur = _safe_nonneg_float(audio.get("duration_seconds"), scale=1000.0)
+                    if emb_dur is not None:
+                        m_item["duration_ms"] = emb_dur
+                    emb_sr = _safe_nonneg_float(audio.get("sample_rate"))
+                    if emb_sr is not None and emb_sr > 0.0:
+                        m_item["sample_rate_hz"] = emb_sr
                     if isinstance(audio.get("channels"), int) and not isinstance(audio["channels"], bool) and audio["channels"] >= 1:
                         m_item["channels"] = audio["channels"]
 
@@ -1788,7 +1928,12 @@ def akousma_to_auditum(
         # 6. Append Core observation layer(s) (carrying feature_refs for any offloaded DSP blobs)
         aud_block = record.get("auditum") if isinstance(record.get("auditum"), dict) else {}
         listenings = aud_block.get("listenings") if isinstance(aud_block.get("listenings"), list) else []
-        valid_listenings = [item for item in listenings if isinstance(item, dict)]
+        valid_listenings = [
+            item for item in listenings
+            if isinstance(item, dict)
+            and item
+            and not _is_private_listening_item(item, private_namespaces, restrict_public_enrichment)
+        ]
         listening_id_to_layer: dict[str, str] = {}
 
         json_refs_by_ns: dict[str, list[dict[str, Any]]] = {}
@@ -1959,34 +2104,85 @@ def akousma_to_auditum(
                     obs_created_at=created_at,
                 )
         else:
-            combined_refs: list[dict[str, Any]] = []
-            for ns in sorted(set(json_refs_by_ns) | set(std_refs_by_ns)):
-                combined_refs.extend(json_refs_by_ns.get(ns, []))
-                combined_refs.extend(std_refs_by_ns.get(ns, []))
-            combined_refs.extend(unscoped_json_refs)
-            combined_refs.extend(unscoped_std_refs)
-            if clean_listening or combined_refs:
+            def _legacy_listener_for_namespace(ns: str, entry: Any, *, total_ns: int) -> dict[str, str]:
+                if ns == "human" or ns.startswith("human."):
+                    return {"type": "human", "id": ns[:512]}
+                if ns == "sensor" or ns.startswith("sensor."):
+                    return {"type": "sensor", "id": ns[:512]}
+                if isinstance(entry, dict):
+                    ltype_raw = entry.get("listener_type")
+                    if not isinstance(ltype_raw, str) and isinstance(entry.get("payload"), dict):
+                        ltype_raw = entry["payload"].get("listener_type")
+                    if isinstance(ltype_raw, str) and ltype_raw in _LISTENER_TYPE_MAP:
+                        return {"type": _LISTENER_TYPE_MAP[ltype_raw], "id": ns[:512]}
+                lid = originating_app if (total_ns == 1 and originating_app != "akousmata") else ns
+                return {"type": "model", "id": lid[:512]}
+
+            all_legacy_ns = sorted(
+                ns for ns in (
+                    set(clean_listening.keys())
+                    | set(json_refs_by_ns.keys())
+                    | set(std_refs_by_ns.keys())
+                )
+                if ns not in private_namespaces and not _is_private_namespace(ns, clean_listening.get(ns))
+            )
+            legacy_listeners = {
+                ns: _legacy_listener_for_namespace(ns, clean_listening.get(ns), total_ns=len(all_legacy_ns))
+                for ns in all_legacy_ns
+            }
+            non_human_ns = [ns for ns in all_legacy_ns if legacy_listeners[ns]["type"] != "human"]
+            attach_unscoped_to_ns = non_human_ns[0] if len(non_human_ns) == 1 else None
+
+            for ns in all_legacy_ns:
+                listener = legacy_listeners[ns]
+                ns_refs = json_refs_by_ns.pop(ns, []) + std_refs_by_ns.pop(ns, [])
+                if ns == attach_unscoped_to_ns:
+                    ns_refs.extend(unscoped_json_refs)
+                    ns_refs.extend(unscoped_std_refs)
+                    unscoped_json_refs.clear()
+                    unscoped_std_refs.clear()
+                if restrict_public_enrichment and not ns_refs:
+                    continue
                 obs_layer = {
                     "kind": "observation",
-                    "listener": {
-                        "type": "model" if originating_app != "akousmata" else "human",
-                        "id": originating_app[:512],
-                    },
+                    "listener": listener,
                     "time_basis": "unanchored",
-                    "tiers": _extract_observation_tiers(record, None),
+                    "tiers": _extract_observation_tiers(record, ns, strict_namespace=True),
                 }
                 if not restrict_public_enrichment:
                     _enrich_observation_metadata(
                         obs_layer,
                         sanitized_record,
-                        None,
+                        ns,
                         listening_id_to_layer,
+                        strict_namespace=True,
                     )
                 if media_entries or media_files:
                     obs_layer["media_ref"] = "m0"
-                if isinstance(record.get("summary"), str) and record["summary"].strip():
+                ns_entry = clean_listening.get(ns)
+                ns_summary = ns_entry.get("summary") if isinstance(ns_entry, dict) else None
+                if isinstance(ns_summary, str) and ns_summary.strip():
+                    obs_layer["summary"] = ns_summary.strip()[:8192]
+                elif len(all_legacy_ns) == 1 and isinstance(record.get("summary"), str) and record["summary"].strip():
                     obs_layer["summary"] = record["summary"].strip()[:8192]
-                _append_observation(obs_layer, combined_refs, obs_created_at=created_at)
+                _append_observation(obs_layer, ns_refs, obs_created_at=created_at)
+
+            if unscoped_json_refs or unscoped_std_refs:
+                unscoped_layer = {
+                    "kind": "observation",
+                    "listener": {"type": "model", "id": originating_app[:512]},
+                    "time_basis": "unanchored",
+                    "tiers": [],
+                }
+                if media_entries or media_files:
+                    unscoped_layer["media_ref"] = "m0"
+                if not all_legacy_ns and isinstance(record.get("summary"), str) and record["summary"].strip():
+                    unscoped_layer["summary"] = record["summary"].strip()[:8192]
+                _append_observation(
+                    unscoped_layer,
+                    unscoped_json_refs + unscoped_std_refs,
+                    obs_created_at=created_at,
+                )
 
         # 7. Append Core dispute layer(s)
         for dis in aud_block.get("disagreements") or []:
@@ -2495,22 +2691,30 @@ def _decode_akousma(container, *, verify_legacy_digest=False, apply_overlays=Fal
     if record["akousma_id"] != profile["akousma_id"] or record["schema_version"] != profile["schema_version"]:
         raise ValueError("Disclosures cannot redefine the canonical identity")
 
-    if verify_legacy_digest and "legacy_source_sha256" in profile:
+    if verify_legacy_digest:
         recomputed = canonical_legacy_sha256(record)
-        if profile["legacy_source_sha256"] not in (recomputed, _historical_sha256(record)):
-            # RFC 8785 JCS normalizes IEEE-754 integer-valued floats (e.g. 8.0 -> 8);
-            # accept when genesis legacy_digests confirms exact RFC 8785 JCS equivalence.
-            jcs_digests = {
-                item.get("digest")
-                for item in ((genesis_layer or {}).get("legacy_digests") or [])
-                if isinstance(item, dict) and item.get("canonicalization") == "rfc8785-jcs"
-            }
-            historical = {d.get("digest") for d in (genesis_layer or {}).get("legacy_digests", [])
-                          if d.get("canonicalization") == HISTORICAL_CANONICALIZATION}
-            if sha256_jcs_hex(record) not in jcs_digests or profile["legacy_source_sha256"] not in historical:
-                raise ValueError(
-                    f"Legacy digest mismatch after reconstruction: {recomputed} != {profile['legacy_source_sha256']}"
-                )
+        recomputed_hist = _historical_sha256(record)
+        jcs_digests = {
+            item.get("digest")
+            for item in ((genesis_layer or {}).get("legacy_digests") or [])
+            if isinstance(item, dict) and item.get("canonicalization") == "rfc8785-jcs"
+        }
+        historical = {
+            item.get("digest")
+            for item in ((genesis_layer or {}).get("legacy_digests") or [])
+            if isinstance(item, dict) and item.get("canonicalization") == HISTORICAL_CANONICALIZATION
+        }
+        if "legacy_source_sha256" in profile:
+            if profile["legacy_source_sha256"] not in (recomputed, recomputed_hist):
+                # RFC 8785 JCS normalizes IEEE-754 integer-valued floats (e.g. 8.0 -> 8);
+                # accept when genesis legacy_digests confirms exact RFC 8785 JCS equivalence.
+                if sha256_jcs_hex(record) not in jcs_digests or profile["legacy_source_sha256"] not in historical:
+                    raise ValueError(
+                        f"Legacy digest mismatch after reconstruction: {recomputed} != {profile['legacy_source_sha256']}"
+                    )
+        elif jcs_digests or historical:
+            if recomputed not in jcs_digests and recomputed_hist not in historical:
+                raise ValueError("Legacy digest mismatch against genesis legacy_digests")
 
     if apply_overlays:
         from . import _fold_overlays
