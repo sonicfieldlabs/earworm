@@ -125,6 +125,23 @@ class ArchiveStore:
                UNION SELECT genesis_id, substr(j.value, length('urn:sfl:akousma:')+1)
                FROM auditum_records, json_each(logical_ids_json) j
                WHERE j.value GLOB 'urn:sfl:akousma:*'""")
+        # Clear unverified URN-derived akousma_id links on external Tier 0 archives once
+        # auditum_identities has retained them for forgetting and revocation checks.
+        for row in sql(
+            "SELECT genesis_id, summary_json FROM auditum_records WHERE is_sfl_akousma=0 AND akousma_id IS NOT NULL"
+        ).fetchall():
+            try:
+                summary = json.loads(row[1])
+                if isinstance(summary, dict) and summary.get("akousma_id") is not None:
+                    summary["akousma_id"] = None
+                    sql(
+                        "UPDATE auditum_records SET akousma_id=NULL, summary_json=? WHERE genesis_id=?",
+                        (json.dumps(summary), row[0]),
+                    )
+                else:
+                    sql("UPDATE auditum_records SET akousma_id=NULL WHERE genesis_id=?", (row[0],))
+            except (ValueError, TypeError):
+                sql("UPDATE auditum_records SET akousma_id=NULL WHERE genesis_id=?", (row[0],))
         sql("""CREATE TABLE IF NOT EXISTS overlay_target_history (
             akousma_id TEXT, target_sha256 TEXT, fields_json TEXT NOT NULL,
             PRIMARY KEY(akousma_id, target_sha256))""")
@@ -682,8 +699,10 @@ class ArchiveStore:
             if old and old["archive_sha256"] == digest:
                 if old["signatures_verified"]:
                     summary["signatures_verified"] = True
-                self.conn.execute("UPDATE auditum_records SET summary_json=?, pruning=? WHERE genesis_id=?",
-                                  (json.dumps(summary), summary["pruning"], gid))
+                self.conn.execute(
+                    "UPDATE auditum_records SET akousma_id=?, is_sfl_akousma=?, summary_json=?, pruning=? WHERE genesis_id=?",
+                    (summary["akousma_id"], summary["is_sfl_akousma"], json.dumps(summary), summary["pruning"], gid),
+                )
                 return summary
             self.conn.execute("""INSERT OR REPLACE INTO auditum_records
                 (genesis_id,head_ids_json,profiles_json,projection,created_at,subject,logical_ids_json,
@@ -694,3 +713,90 @@ class ArchiveStore:
                  summary["is_sfl_akousma"], summary["pruning"], summary["has_disputes"], summary["has_absences"],
                  digest, summary["archive_path"], json.dumps(summary)))
             return summary
+
+    def canonical_auditum_for(self, akousma_id: str):
+        """Return the newest verified SFL Auditum archive genuinely bound to canonical akousma_id.
+
+        Verifies that the candidate carries a valid genesis ``org.sonicfieldlabs.akousma/1``
+        profile matching both ``akousma_id`` and the canonical record's digest (or an approved
+        target-history transition), preventing unverified external Tier 0 URN collisions from
+        hijacking canonical bindings and ensuring older entries never overwrite newer ones.
+        """
+        if not isinstance(akousma_id, str) or not akousma_id:
+            return None
+        record = self.get(akousma_id)
+        if record is None or self.forgotten(akousma_id):
+            return None
+        current_pins = {
+            bridge.canonical_legacy_sha256(record),
+            bridge._historical_sha256(record),
+        }
+        expected_pins = set(current_pins)
+        for (digest,) in self.conn.execute(
+            "SELECT target_sha256 FROM overlay_target_history WHERE akousma_id=?",
+            (akousma_id,),
+        ):
+            expected_pins.add(digest)
+
+        best = None
+        offset = 0
+        batch_size = 200
+        while True:
+            rows = self.list_auditums(
+                akousma_id=akousma_id,
+                is_sfl_akousma=True,
+                limit=batch_size,
+                offset=offset,
+            )
+            if not rows:
+                break
+            for entry in rows:
+                gid = entry.get("genesis_id")
+                if not gid or not entry.get("is_sfl_akousma"):
+                    continue
+                try:
+                    summary, _, _, layers, _ = self.verified_auditum(gid)
+                except (KeyError, ValueError, OSError):
+                    continue
+                genesis_layer = layers.get(gid)
+                if not isinstance(genesis_layer, dict):
+                    continue
+                profile = (genesis_layer.get("ext") or {}).get(bridge.AUDITUM_AKOUSMA_PROFILE_ID)
+                if (
+                    not isinstance(profile, dict)
+                    or profile.get("akousma_id") != akousma_id
+                    or bridge.validate_auditum_akousma_profile(profile)
+                ):
+                    continue
+                digests = {
+                    profile.get("legacy_source_sha256"),
+                    *(
+                        d.get("digest")
+                        for d in (genesis_layer.get("legacy_digests") or [])
+                        if isinstance(d, dict)
+                    ),
+                }
+                if not (digests & expected_pins):
+                    continue
+                epoch = datetime.min.replace(tzinfo=timezone.utc)
+                try:
+                    created_ts = instant(summary["created_at"])
+                except Exception:
+                    created_ts = epoch
+                latest_layer_ts = created_ts
+                for layer in layers.values():
+                    ts = layer.get("created_at")
+                    if isinstance(ts, str):
+                        try:
+                            parsed = instant(ts)
+                            if parsed > latest_layer_ts:
+                                latest_layer_ts = parsed
+                        except Exception:
+                            pass
+                sort_key = (bool(digests & current_pins), latest_layer_ts, created_ts, gid)
+                if best is None or sort_key > best[0]:
+                    best = (sort_key, summary)
+            if len(rows) < batch_size:
+                break
+            offset += len(rows)
+        return best[1] if best is not None else None

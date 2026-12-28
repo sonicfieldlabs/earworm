@@ -464,6 +464,71 @@ def _restore_inline_audio(record, entries):
             raise ValueError("Invalid inline audio binding")
 
 
+_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted"})
+_VALID_REPRESENTATION_FORMS = frozenset({
+    "waveform", "spectrogram", "mel_spectrogram", "transcript", "features", "symbolic", "other",
+})
+_VALID_BINDING_BASES = frozenset({"verified", "unknown"})
+_VALID_TELEMETRY_STATUSES = frozenset({"complete", "abstained", "failed", "cancelled"})
+_MAX_SAFE_INT = 9007199254740991
+
+
+def _is_private_or_restricted_scope(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for key in ("privacy", "visibility", "disclosure", "audience"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip().lower() in _PRIVATE_SCOPE_VALUES:
+            return True
+    return obj.get("private") is True or obj.get("restricted") is True
+
+
+def _is_private_namespace(ns: str, entry: Any) -> bool:
+    if not isinstance(ns, str):
+        return False
+    if ns in _PRIVATE_FIELD_NAMES or ns.startswith(("_private", "private.")):
+        return True
+    if not isinstance(entry, dict):
+        return False
+    if _is_private_or_restricted_scope(entry):
+        return True
+    payload = entry.get("payload")
+    return isinstance(payload, dict) and _is_private_or_restricted_scope(payload)
+
+
+def _valid_range_pair(value: Any) -> tuple[float, float] | None:
+    if not isinstance(value, list) or len(value) != 2:
+        return None
+    start, end = value
+    if (
+        isinstance(start, bool)
+        or isinstance(end, bool)
+        or not isinstance(start, (int, float))
+        or not isinstance(end, (int, float))
+    ):
+        return None
+    s, e = float(start), float(end)
+    if not (math.isfinite(s) and math.isfinite(e) and 0.0 <= s <= e):
+        return None
+    return s, e
+
+
+def _validate_relation_ranges_in_payload(payload: Any) -> None:
+    """Reject malformed sub-clip time ranges before projection or export."""
+    if isinstance(payload, dict):
+        for rng_key in ("source_time_range_ms", "target_time_range_ms"):
+            if rng_key in payload:
+                if _valid_range_pair(payload[rng_key]) is None:
+                    raise ValueError(
+                        f"Invalid {rng_key}: expected finite [start_ms, end_ms] with 0 <= start <= end"
+                    )
+        for v in payload.values():
+            _validate_relation_ranges_in_payload(v)
+    elif isinstance(payload, list):
+        for item in payload:
+            _validate_relation_ranges_in_payload(item)
+
+
 def _extract_private_entries(
     obj: Any,
     path: list[str],
@@ -475,8 +540,10 @@ def _extract_private_entries(
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
             here = [*path, k]
+            private_listening_ns = (path == ["listening"] and _is_private_namespace(k, v))
             sensitive = (
                 k in _PRIVATE_FIELD_NAMES or k in _LOCATION_FIELD_NAMES
+                or private_listening_ns
                 or (private_account and k in {
                     "notes", "note", "place", "listener_id", "actor", "attributed_to",
                     "summary", "subject", "heard_at", "listener_name",
@@ -502,13 +569,21 @@ def _extract_private_entries(
 
 
 def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]) -> None:
+    allowed_leaf_keys = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | {
+        "value", "note", "notes", "place", "actor", "attributed_to", "listener_id",
+        "summary", "subject", "heard_at", "listener_name",
+    }
     for item in entries:
         path = item.get("path")
+        private_listening_path = (
+            isinstance(path, list)
+            and len(path) == 2
+            and path[0] == "listening"
+            and isinstance(path[1], str)
+            and _is_private_namespace(path[1], item.get("value"))
+        )
         if (not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path)
-                or path[-1] not in _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | {
-                    "value", "note", "notes", "place", "actor", "attributed_to", "listener_id",
-                    "summary", "subject", "heard_at", "listener_name",
-                }):
+                or (path[-1] not in allowed_leaf_keys and not private_listening_path)):
             raise ValueError("Invalid private disclosure path")
         cur: Any = root
         ok = True
@@ -578,9 +653,7 @@ _RANGE_PAIR_KEYS = frozenset({
 def _is_feature(key, value):
     if not isinstance(value, (list, dict)):
         return False
-    if key in _RANGE_PAIR_KEYS and isinstance(value, list) and len(value) == 2 and all(
-        type(item) in (int, float) for item in value
-    ):
+    if key in _RANGE_PAIR_KEYS and _valid_range_pair(value) is not None:
         return False
     if key in _FEATURE_OFFLOAD_KEYS or key.lower() in {
         "mfcc", "chroma", "spectrum", "spectral_features", "feature_vector", "featurevector",
@@ -669,50 +742,102 @@ def _restore_offloaded_features(
         parent[key] = json.loads(raw.decode("utf-8"))
 
 
-def _collect_standard_embeddings(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, tuple[bytes, str, str]]]:
-    """Emit standardized float32 embedding features for any valid Earworm embeddings.
+def _collect_standard_embeddings(
+    record: dict[str, Any],
+    *,
+    restrict_public: bool = False,
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]], dict[tuple[str, str], tuple[bytes, str, str]]]:
+    """Emit standardized float32 embedding features scoped to their originating namespace.
 
-    Keeps the lossless JSON feature offloading untouched so canonical restoration
-    stays bit-exact while exposing cross-compatible `features/sha256/*.f32` vectors.
+    Reads ONLY the sanitized/filtered record (post inline-audio & private-entry stripping,
+    pre JSON feature offloading). Deduplicates physical `.f32` blobs independently from
+    `feature_ref` descriptors so distinct embedding spaces sharing identical float32 bytes
+    retain every descriptor while sharing one physical blob file.
     """
     from .model_ecology import embedding as parse_embedding
 
-    candidates: list[Any] = []
+    if restrict_public or _is_private_or_restricted_scope(record):
+        return {}, [], {}
+
+    by_namespace: dict[str, list[dict[str, Any]]] = {}
+    unscoped_refs: list[dict[str, Any]] = []
+    blobs: dict[tuple[str, str], tuple[bytes, str, str]] = {}
+
+    def _extract_from_candidates(candidates: list[Any], target_list: list[dict[str, Any]]) -> None:
+        seen_ref_digests = {sha256_jcs_hex(r) for r in target_list}
+        for cand in candidates:
+            if not isinstance(cand, dict) or parse_embedding(cand) is None:
+                continue
+            space = cand["space"]
+            vec = cand["vector"]
+            if has_inline_audio_payload(space):
+                continue
+            try:
+                ref, _rel_path, raw = auditum.build_embedding_feature(
+                    vec,
+                    space,
+                    reidentification_risk="medium",
+                )
+            except Exception:
+                continue
+            if has_inline_audio_payload(ref):
+                continue
+            ref_digest = sha256_jcs_hex(ref)
+            if ref_digest in seen_ref_digests:
+                continue
+            seen_ref_digests.add(ref_digest)
+            target_list.append(ref)
+            blobs.setdefault((ref["sha256"], "f32"), (raw, "f32", ref["mime"]))
+
     app_ext = (record.get("extensions") or {}).get("akousmata.app")
-    if isinstance(app_ext, dict):
-        candidates.extend([app_ext.get("embedding"), app_ext.get("embedding_vector")])
+    if isinstance(app_ext, dict) and not _is_private_or_restricted_scope(app_ext):
+        app_cands: list[Any] = [app_ext.get("embedding"), app_ext.get("embedding_vector")]
+        if isinstance(app_ext.get("embeddings"), list):
+            app_cands.extend(app_ext["embeddings"])
+        _extract_from_candidates(app_cands, unscoped_refs)
+
     listening = record.get("listening")
     if isinstance(listening, dict):
         for ns in sorted(listening.keys()):
             entry = listening.get(ns)
-            if not isinstance(entry, dict):
+            if not isinstance(entry, dict) or _is_private_namespace(ns, entry):
                 continue
             payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-            if isinstance(payload, dict):
-                candidates.extend([payload.get("embedding"), payload.get("embedding_vector")])
+            if not isinstance(payload, dict) or _is_private_or_restricted_scope(payload):
+                continue
+            ns_cands: list[Any] = [payload.get("embedding"), payload.get("embedding_vector")]
+            if isinstance(payload.get("embeddings"), list):
+                ns_cands.extend(payload["embeddings"])
+            ns_refs: list[dict[str, Any]] = []
+            _extract_from_candidates(ns_cands, ns_refs)
+            if ns_refs:
+                by_namespace[ns] = ns_refs
 
-    refs: list[dict[str, Any]] = []
-    blobs: dict[str, tuple[bytes, str, str]] = {}
-    seen_shas: set[str] = set()
-    for cand in candidates:
-        if not isinstance(cand, dict) or parse_embedding(cand) is None:
-            continue
-        space = cand["space"]
-        vec = cand["vector"]
-        try:
-            ref, _rel_path, raw = auditum.build_embedding_feature(
-                vec,
-                space,
-                reidentification_risk="medium",
-            )
-        except Exception:
-            continue
-        if ref["sha256"] in seen_shas:
-            continue
-        seen_shas.add(ref["sha256"])
-        refs.append(ref)
-        blobs[ref["sha256"]] = (raw, "f32", ref["mime"])
-    return refs, blobs
+    return by_namespace, unscoped_refs, blobs
+
+
+def _attach_valid_observation_fields(obs_layer: dict[str, Any], updates: dict[str, Any]) -> bool:
+    """Attach optional draft2 observation fields only when valid under Core schema & time rules."""
+    if not updates or has_inline_audio_payload(updates):
+        return False
+    from auditum.errors import AUDITUM_E_INVALID_LAYER, AuditumError
+    from auditum.graph import check_time
+    from auditum.schema import validate as validate_auditum_schema
+
+    trial = {
+        "schema": "auditum.layer/1",
+        "parent_ids": ["sha256:" + "0" * 64],
+        "created_at": "1970-01-01T00:00:00Z",
+        **obs_layer,
+        **updates,
+    }
+    try:
+        validate_auditum_schema(trial, "layer", AUDITUM_E_INVALID_LAYER)
+        check_time(trial, {})
+    except (AuditumError, TypeError, ValueError):
+        return False
+    obs_layer.update(updates)
+    return True
 
 
 def _enrich_observation_metadata(
@@ -720,37 +845,62 @@ def _enrich_observation_metadata(
     record: dict[str, Any],
     namespace: str | None,
     listening_id_to_layer: dict[str, str],
+    *,
+    strict_namespace: bool = False,
 ) -> None:
-    """Propagate model-native listening metadata into Core v1.0-draft2 observation fields."""
-    listening = record.get("listening")
-    if not isinstance(listening, dict):
+    """Propagate model-native listening metadata into Core v1.0-draft2 observation fields.
+
+    Reads ONLY the sanitized/filtered record and validates every optional enrichment against
+    its exact Core schema contract, gracefully omitting unsupported or malformed optional fields.
+    """
+    if _is_private_or_restricted_scope(record):
         return
-    namespaces = [namespace] if namespace and namespace in listening else sorted(listening.keys())
+    listening = record.get("listening")
+    if isinstance(listening, dict):
+        if namespace is not None:
+            namespaces = [namespace] if namespace in listening else []
+        elif strict_namespace:
+            namespaces = []
+        else:
+            namespaces = sorted(listening.keys())
+    else:
+        namespaces = []
+
     payloads: list[dict[str, Any]] = []
     for ns in namespaces:
         entry = listening.get(ns)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or _is_private_namespace(ns, entry):
             continue
         payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
-        if isinstance(payload, dict):
+        if isinstance(payload, dict) and not _is_private_or_restricted_scope(payload):
             payloads.append(payload)
 
-    cov = record.get("covenant") if isinstance(record.get("covenant"), dict) else {}
-    cov_sha = _clean_sha256(cov.get("sha256"))
-    if cov_sha and "orientation_sha256" not in obs_layer:
-        obs_layer["orientation_sha256"] = cov_sha
+    valid_existing_layers = {
+        lid for lid in listening_id_to_layer.values()
+        if isinstance(lid, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", lid)
+    }
 
     for payload in payloads:
         if "listening_mode" not in obs_layer:
             mode = payload.get("listening_mode") or payload.get("akouo_mode") or payload.get("mode")
             if isinstance(mode, str) and mode.strip():
-                obs_layer["listening_mode"] = mode.strip()[:128]
+                _attach_valid_observation_fields(obs_layer, {"listening_mode": mode.strip()[:128]})
 
         if "orientation_sha256" not in obs_layer:
             lprof = payload.get("listening_profile") if isinstance(payload.get("listening_profile"), dict) else {}
-            osha = _clean_sha256(payload.get("orientation_sha256") or lprof.get("document_sha256"))
+            osha = _clean_sha256(payload.get("orientation_sha256")) or _clean_sha256(lprof.get("document_sha256"))
             if osha:
-                obs_layer["orientation_sha256"] = osha
+                _attach_valid_observation_fields(obs_layer, {"orientation_sha256": osha})
+
+        if "reading_convention" not in obs_layer and isinstance(payload.get("reading_convention"), dict):
+            rc_in = payload["reading_convention"]
+            rc_id = rc_in.get("id")
+            rc_rev = rc_in.get("revision")
+            if isinstance(rc_id, str) and rc_id.strip() and isinstance(rc_rev, str) and rc_rev.strip():
+                _attach_valid_observation_fields(
+                    obs_layer,
+                    {"reading_convention": {"id": rc_id.strip()[:128], "revision": rc_rev.strip()[:64]}},
+                )
 
         # Map earworm/analysis-evidence/v1 or explicit input_rendition into input_rendition
         if "input_rendition" not in obs_layer:
@@ -758,51 +908,71 @@ def _enrich_observation_metadata(
             view = payload.get("view") if isinstance(payload.get("view"), dict) else None
             rend: dict[str, Any] = {}
             if isinstance(raw_rend, dict):
-                for k in ("representation_form", "encoding", "binding_basis"):
-                    if isinstance(raw_rend.get(k), str) and raw_rend[k]:
-                        rend[k] = raw_rend[k]
+                rform = raw_rend.get("representation_form")
+                if isinstance(rform, str) and rform in _VALID_REPRESENTATION_FORMS:
+                    rend["representation_form"] = rform
+                bbasis = raw_rend.get("binding_basis")
+                if isinstance(bbasis, str) and bbasis in _VALID_BINDING_BASES:
+                    rend["binding_basis"] = bbasis
+                enc = raw_rend.get("encoding")
+                if isinstance(enc, str) and enc.strip():
+                    rend["encoding"] = enc.strip()[:128]
                 ssha = _clean_sha256(raw_rend.get("submitted_sha256"))
                 if ssha:
                     rend["submitted_sha256"] = ssha
-                for k in ("sample_rate_hz", "channels", "start_sample", "end_sample"):
-                    v = raw_rend.get(k)
-                    if type(v) is int and v >= 0:
-                        rend[k] = v
+                sr = raw_rend.get("sample_rate_hz")
+                if type(sr) is int and 1 <= sr <= 1000000:
+                    rend["sample_rate_hz"] = sr
+                ch = raw_rend.get("channels")
+                if type(ch) is int and 1 <= ch <= 256:
+                    rend["channels"] = ch
+                ssamp = raw_rend.get("start_sample")
+                if type(ssamp) is int and 0 <= ssamp <= _MAX_SAFE_INT:
+                    rend["start_sample"] = ssamp
+                esamp = raw_rend.get("end_sample")
+                if type(esamp) is int and 1 <= esamp <= _MAX_SAFE_INT:
+                    rend["end_sample"] = esamp
                 for k in ("start_ms", "end_ms"):
                     v = raw_rend.get(k)
-                    if type(v) in (int, float) and v >= 0:
+                    if type(v) in (int, float) and math.isfinite(float(v)) and float(v) >= 0.0:
                         rend[k] = float(v)
                 if isinstance(raw_rend.get("transformations"), list):
-                    tr = [str(x)[:256] for x in raw_rend["transformations"] if isinstance(x, str) and x]
+                    tr = [x.strip()[:256] for x in raw_rend["transformations"] if isinstance(x, str) and x.strip()]
                     if tr:
                         rend["transformations"] = tr
             elif isinstance(view, dict):
                 ssha = _clean_sha256(view.get("content_sha256"))
                 if ssha:
                     rend["submitted_sha256"] = ssha
-                if type(view.get("sample_rate_hz")) is int and view["sample_rate_hz"] >= 1:
-                    rend["sample_rate_hz"] = view["sample_rate_hz"]
-                if type(view.get("channels")) is int and view["channels"] >= 1:
-                    rend["channels"] = view["channels"]
-                if type(view.get("start_seconds")) in (int, float) and view["start_seconds"] >= 0:
-                    rend["start_ms"] = round(float(view["start_seconds"]) * 1000.0, 3)
-                if type(view.get("end_seconds")) in (int, float) and view["end_seconds"] >= 0:
-                    rend["end_ms"] = round(float(view["end_seconds"]) * 1000.0, 3)
+                sr = view.get("sample_rate_hz")
+                if type(sr) is int and 1 <= sr <= 1000000:
+                    rend["sample_rate_hz"] = sr
+                ch = view.get("channels")
+                if type(ch) is int and 1 <= ch <= 256:
+                    rend["channels"] = ch
+                ssec = view.get("start_seconds")
+                if type(ssec) in (int, float) and math.isfinite(float(ssec)) and float(ssec) >= 0.0:
+                    rend["start_ms"] = round(float(ssec) * 1000.0, 3)
+                esec = view.get("end_seconds")
+                if type(esec) in (int, float) and math.isfinite(float(esec)) and float(esec) >= 0.0:
+                    rend["end_ms"] = round(float(esec) * 1000.0, 3)
                 if isinstance(view.get("transformations"), list):
-                    tr = [str(x)[:256] for x in view["transformations"] if isinstance(x, str) and x]
+                    tr = [x.strip()[:256] for x in view["transformations"] if isinstance(x, str) and x.strip()]
                     if tr:
                         rend["transformations"] = tr
             if rend:
                 if "start_sample" in rend and "end_sample" in rend and rend["end_sample"] <= rend["start_sample"]:
+                    rend.pop("start_sample", None)
                     rend.pop("end_sample", None)
                 if "start_ms" in rend and "end_ms" in rend and rend["end_ms"] < rend["start_ms"]:
+                    rend.pop("start_ms", None)
                     rend.pop("end_ms", None)
                 if "end_sample" in rend and "start_sample" not in rend:
                     rend.pop("end_sample", None)
                 if "end_ms" in rend and "start_ms" not in rend:
                     rend.pop("end_ms", None)
                 if rend:
-                    obs_layer["input_rendition"] = rend
+                    _attach_valid_observation_fields(obs_layer, {"input_rendition": rend})
 
         # Map model apparatus fields when present
         if "apparatus" not in obs_layer:
@@ -825,51 +995,99 @@ def _enrich_observation_metadata(
                 val = _clean_sha256(app_in.get(sha_k) if sha_k in app_in else payload.get(sha_k))
                 if val:
                     app_out[sha_k] = val
+            raw_ap = app_in.get("aperture_hz") if "aperture_hz" in app_in else payload.get("aperture_hz")
+            ap_pair = _valid_range_pair(raw_ap)
+            if ap_pair is not None:
+                app_out["aperture_hz"] = [ap_pair[0], ap_pair[1]]
+            if isinstance(app_in.get("notes"), str) and app_in["notes"].strip():
+                app_out["notes"] = app_in["notes"].strip()[:2048]
             if app_out:
-                obs_layer["apparatus"] = app_out
+                _attach_valid_observation_fields(obs_layer, {"apparatus": app_out})
 
         # Map context_policy / context_layer_ids (only referencing layers already present)
         if "context_policy" not in obs_layer:
             cpol = payload.get("context_policy")
-            if cpol == "independent":
-                obs_layer["context_policy"] = "independent"
-            elif cpol == "informed":
-                raw_ctx = payload.get("context_layer_ids") or payload.get("context_listening_ids") or []
-                resolved_ctx = [
-                    listening_id_to_layer.get(x, x)
-                    for x in raw_ctx
-                    if isinstance(x, str) and (x in listening_id_to_layer or x in listening_id_to_layer.values())
-                ]
-                resolved_ctx = list(dict.fromkeys(resolved_ctx))
-                if resolved_ctx:
-                    obs_layer["context_policy"] = "informed"
-                    obs_layer["context_layer_ids"] = resolved_ctx
+            if isinstance(cpol, str):
+                if cpol == "independent":
+                    _attach_valid_observation_fields(obs_layer, {"context_policy": "independent"})
+                elif cpol == "informed":
+                    raw_ctx = payload.get("context_layer_ids")
+                    if not isinstance(raw_ctx, list):
+                        raw_ctx = payload.get("context_listening_ids")
+                    if isinstance(raw_ctx, list):
+                        resolved_ctx: list[str] = []
+                        for x in raw_ctx:
+                            if not isinstance(x, str):
+                                continue
+                            resolved = listening_id_to_layer.get(x, x)
+                            if resolved in valid_existing_layers and resolved not in resolved_ctx:
+                                resolved_ctx.append(resolved)
+                        if resolved_ctx:
+                            _attach_valid_observation_fields(
+                                obs_layer,
+                                {"context_policy": "informed", "context_layer_ids": resolved_ctx},
+                            )
+
+        # Map claim_permissions when valid and consistent with tier bases
+        if "claim_permissions" not in obs_layer and isinstance(payload.get("claim_permissions"), dict):
+            cp_in = payload["claim_permissions"]
+            cp_out = {
+                k: cp_in[k]
+                for k in (
+                    "heard_allowed",
+                    "measured_allowed",
+                    "inferred_allowed",
+                    "interpreted_allowed",
+                    "speculative_allowed",
+                )
+                if type(cp_in.get(k)) is bool
+            }
+            if cp_out:
+                _attach_valid_observation_fields(obs_layer, {"claim_permissions": cp_out})
 
         # Map telemetry when valid
         if "telemetry" not in obs_layer and isinstance(payload.get("telemetry"), dict):
             tel_in = payload["telemetry"]
-            if tel_in.get("status") in {"complete", "abstained", "failed", "cancelled"}:
-                tel_out: dict[str, Any] = {"status": tel_in["status"]}
+            tel_status = tel_in.get("status")
+            if isinstance(tel_status, str) and tel_status in _VALID_TELEMETRY_STATUSES:
+                tel_out: dict[str, Any] = {"status": tel_status}
                 for nk in ("latency_ms", "cost_usd"):
                     v = tel_in.get(nk)
-                    if type(v) in (int, float) and v >= 0:
+                    if type(v) in (int, float) and math.isfinite(float(v)) and float(v) >= 0.0:
                         tel_out[nk] = float(v)
                 for ik in ("input_tokens", "output_tokens"):
                     v = tel_in.get(ik)
-                    if type(v) is int and v >= 0:
+                    if type(v) is int and 0 <= v <= _MAX_SAFE_INT:
                         tel_out[ik] = v
-                obs_layer["telemetry"] = tel_out
+                _attach_valid_observation_fields(obs_layer, {"telemetry": tel_out})
+
+    # Fallback to covenant digest ONLY when no explicit orientation digest was supplied.
+    if "orientation_sha256" not in obs_layer:
+        cov = record.get("covenant") if isinstance(record.get("covenant"), dict) else {}
+        cov_sha = _clean_sha256(cov.get("sha256"))
+        if cov_sha:
+            _attach_valid_observation_fields(obs_layer, {"orientation_sha256": cov_sha})
 
 
-def _extract_observation_tiers(record: dict[str, Any], namespace: str | None) -> list[dict[str, Any]]:
+def _extract_observation_tiers(
+    record: dict[str, Any],
+    namespace: str | None,
+    *,
+    strict_namespace: bool = False,
+) -> list[dict[str, Any]]:
     listening = record.get("listening")
     if not isinstance(listening, dict):
         return []
-    namespaces = [namespace] if namespace and namespace in listening else sorted(listening.keys())
+    if namespace is not None:
+        namespaces = [namespace] if namespace in listening else []
+    elif strict_namespace:
+        namespaces = []
+    else:
+        namespaces = sorted(listening.keys())
     tiers: list[dict[str, Any]] = []
     for ns in namespaces:
         entry = listening.get(ns)
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or _is_private_namespace(ns, entry):
             continue
         payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
         events: list[dict[str, Any]] = []
@@ -1091,6 +1309,8 @@ def _build_overlay_annotation_layer(
     if not isolated and isinstance(overlay.get("reason"), str) and overlay["reason"].strip():
         layer["note"] = overlay["reason"].strip()[:8192]
     if kind == "relation":
+        _validate_relation_ranges_in_payload(overlay.get("payload"))
+        _validate_relation_ranges_in_payload(sanitized_payload)
         rels = sanitized_payload.get("relations") if isinstance(sanitized_payload.get("relations"), list) else (
             [sanitized_payload["relation"]] if isinstance(sanitized_payload.get("relation"), dict) else (
                 [sanitized_payload] if isinstance(sanitized_payload, dict) and "type" in sanitized_payload else []
@@ -1108,14 +1328,13 @@ def _build_overlay_annotation_layer(
             if isinstance(rel.get("target_layer_id"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", rel["target_layer_id"]):
                 item["target_layer_id"] = rel["target_layer_id"]
             for rng_key in ("source_time_range_ms", "target_time_range_ms"):
-                rng = rel.get(rng_key)
-                if (
-                    isinstance(rng, list)
-                    and len(rng) == 2
-                    and all(type(x) in (int, float) and x >= 0 for x in rng)
-                    and float(rng[0]) <= float(rng[1])
-                ):
-                    item[rng_key] = [float(rng[0]), float(rng[1])]
+                if rng_key in rel:
+                    pair = _valid_range_pair(rel[rng_key])
+                    if pair is None:
+                        raise ValueError(
+                            f"Invalid {rng_key}: expected finite [start_ms, end_ms] with 0 <= start <= end"
+                        )
+                    item[rng_key] = [pair[0], pair[1]]
             if isinstance(rel.get("note"), str) and rel["note"]:
                 item["note"] = rel["note"][:2048]
             mapped_rels.append(item)
@@ -1191,6 +1410,13 @@ def akousma_to_auditum(
     record, inline_audio = _split_inline_audio(record)
     location = record.pop("location", None)
     record = _extract_private_entries(record, [], private_entries, private_account)
+    sanitized_record = record
+    restrict_public_enrichment = (
+        private_account
+        or _is_private_or_restricted_scope(sanitized_record)
+        or _is_private_or_restricted_scope(app)
+        or _is_private_or_restricted_scope(human)
+    )
     # Scan before deriving the profile, observation tiers or public metadata.
     offloaded_records = []
     feature_blobs = {}
@@ -1447,6 +1673,9 @@ def akousma_to_auditum(
     from . import _topo_sort_overlays
 
     ordered_overlays = _topo_sort_overlays(list(overlays)) if overlays else []
+    for ov in ordered_overlays:
+        if ov.get("kind") == "relation":
+            _validate_relation_ranges_in_payload(ov.get("payload"))
     prepared_overlays = [
         (
             ov,
@@ -1559,37 +1788,95 @@ def akousma_to_auditum(
         # 6. Append Core observation layer(s) (carrying feature_refs for any offloaded DSP blobs)
         aud_block = record.get("auditum") if isinstance(record.get("auditum"), dict) else {}
         listenings = aud_block.get("listenings") if isinstance(aud_block.get("listenings"), list) else []
+        valid_listenings = [item for item in listenings if isinstance(item, dict)]
         listening_id_to_layer: dict[str, str] = {}
-        feature_refs_for_obs = [
-            {
+
+        json_refs_by_ns: dict[str, list[dict[str, Any]]] = {}
+        unscoped_json_refs: list[dict[str, Any]] = []
+        for item in offloaded_records:
+            fref = {
                 "sha256": item["sha256"],
                 "mime": item["mime"],
                 "kind": item["kind"],
                 "path": item["path"],
             }
-            for item in offloaded_records
-        ]
-        all_feature_blobs = dict(feature_blobs)
-        if offload_features:
-            std_emb_refs, std_emb_blobs = _collect_standard_embeddings(original)
-            existing_shas = {r["sha256"] for r in feature_refs_for_obs}
-            for eref in std_emb_refs:
-                if eref["sha256"] not in existing_shas:
-                    feature_refs_for_obs.append(eref)
-                    existing_shas.add(eref["sha256"])
-            for esha, eblob in std_emb_blobs.items():
-                all_feature_blobs.setdefault(esha, eblob)
-        features_to_attach = [
-            (blob_bytes, blob_ext, blob_mime)
-            for blob_bytes, blob_ext, blob_mime in all_feature_blobs.values()
-        ]
-        attached_features = False
+            jpath = item.get("json_path") or []
+            if len(jpath) >= 2 and jpath[0] == "listening" and isinstance(jpath[1], str):
+                json_refs_by_ns.setdefault(jpath[1], []).append(fref)
+            else:
+                unscoped_json_refs.append(fref)
 
-        if listenings:
-            for item in listenings:
-                if not isinstance(item, dict):
-                    continue
+        all_feature_blobs: dict[tuple[str, str], tuple[bytes, str, str]] = {
+            (sha, blob_ext): (blob_bytes, blob_ext, blob_mime)
+            for sha, (blob_bytes, blob_ext, blob_mime) in feature_blobs.items()
+        }
+        std_refs_by_ns: dict[str, list[dict[str, Any]]] = {}
+        unscoped_std_refs: list[dict[str, Any]] = []
+        if offload_features and not restrict_public_enrichment:
+            std_refs_by_ns, unscoped_std_refs, std_emb_blobs = _collect_standard_embeddings(
+                sanitized_record,
+                restrict_public=restrict_public_enrichment,
+            )
+            for bkey, bval in std_emb_blobs.items():
+                all_feature_blobs.setdefault(bkey, bval)
+
+        written_blob_keys: set[tuple[str, str]] = set()
+
+        def _dedupe_refs(refs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for r in refs:
+                d = sha256_jcs_hex(r)
+                if d not in seen:
+                    seen.add(d)
+                    out.append(r)
+            return out
+
+        def _blobs_for_refs(refs: list[dict[str, Any]]) -> list[tuple[bytes, str, str]] | None:
+            pending: list[tuple[bytes, str, str]] = []
+            for r in refs:
+                fpath = r.get("path") or ""
+                fext = fpath.rsplit(".", 1)[-1] if "." in fpath else (
+                    "f32" if r.get("dtype") == "float32" else "json"
+                )
+                bkey = (r["sha256"], fext)
+                if bkey not in written_blob_keys and bkey in all_feature_blobs:
+                    pending.append(all_feature_blobs[bkey])
+                    written_blob_keys.add(bkey)
+            return pending or None
+
+        def _append_observation(
+            obs_layer: dict[str, Any],
+            refs: list[dict[str, Any]],
+            *,
+            obs_created_at: str,
+        ) -> str:
+            nonlocal manifest
+            clean_refs = _dedupe_refs(refs)
+            if clean_refs:
+                obs_layer["feature_refs"] = clean_refs
+            if (not include_audio or nonlocal_export) and has_inline_audio_payload(obs_layer):
+                raise ValueError("Public observation layer must not carry inline audio")
+            obs_id, manifest = auditum.append_layer(
+                work_dir,
+                obs_layer,
+                parent_ids=[genesis_id],
+                created_at=obs_created_at,
+                features=_blobs_for_refs(clean_refs),
+                signing_private_key=signing_private_key,
+                signer_label=signer_label,
+                signature_purpose="authorship" if signing_private_key else None,
+                include_markdown=include_markdown,
+            )
+            return obs_id
+
+        if valid_listenings:
+            plural = len(valid_listenings) > 1
+            for item in valid_listenings:
                 ltype = _LISTENER_TYPE_MAP.get(str(item.get("listener_type") or "other"), "model")
+                raw_ns = item.get("report_namespace")
+                ns = raw_ns if isinstance(raw_ns, str) and raw_ns else None
+                strict_ns = plural or ns is not None or ltype == "human"
                 obs_layer: dict[str, Any] = {
                     "kind": "observation",
                     "listener": {
@@ -1597,62 +1884,109 @@ def akousma_to_auditum(
                         "id": str(item.get("listener_id") or "unknown")[:512],
                     },
                     "time_basis": "unanchored",
-                    "tiers": _extract_observation_tiers(record, item.get("report_namespace")),
+                    "tiers": _extract_observation_tiers(record, ns, strict_namespace=strict_ns),
                 }
-                if not private_account:
+                if not restrict_public_enrichment:
                     _enrich_observation_metadata(
-                        obs_layer, original, item.get("report_namespace"), listening_id_to_layer
+                        obs_layer,
+                        sanitized_record,
+                        ns,
+                        listening_id_to_layer,
+                        strict_namespace=strict_ns,
                     )
                 if media_entries or media_files:
                     obs_layer["media_ref"] = "m0"
                 if isinstance(item.get("note"), str) and item["note"].strip():
                     obs_layer["summary"] = item["note"].strip()[:8192]
-                if not attached_features and feature_refs_for_obs:
-                    obs_layer["feature_refs"] = feature_refs_for_obs
-                obs_id, manifest = auditum.append_layer(
-                    work_dir,
+
+                layer_refs: list[dict[str, Any]] = []
+                if ns is not None:
+                    layer_refs.extend(json_refs_by_ns.pop(ns, []))
+                    layer_refs.extend(std_refs_by_ns.pop(ns, []))
+                elif not strict_ns:
+                    for rem_ns in sorted(set(json_refs_by_ns) | set(std_refs_by_ns)):
+                        layer_refs.extend(json_refs_by_ns.pop(rem_ns, []))
+                        layer_refs.extend(std_refs_by_ns.pop(rem_ns, []))
+                    layer_refs.extend(unscoped_json_refs)
+                    layer_refs.extend(unscoped_std_refs)
+                    unscoped_json_refs.clear()
+                    unscoped_std_refs.clear()
+
+                obs_id = _append_observation(
                     obs_layer,
-                    parent_ids=[genesis_id],
-                    created_at=_normalize_rfc3339(item.get("created_at") or created_at),
-                    features=features_to_attach if (not attached_features and features_to_attach) else None,
-                    signing_private_key=signing_private_key,
-                    signer_label=signer_label,
-                    signature_purpose="authorship" if signing_private_key else None,
-                    include_markdown=include_markdown,
+                    layer_refs,
+                    obs_created_at=_normalize_rfc3339(item.get("created_at") or created_at),
                 )
-                attached_features = True
                 if isinstance(item.get("listening_id"), str):
                     listening_id_to_layer[item["listening_id"]] = obs_id
-        elif clean_listening or feature_refs_for_obs:
-            obs_layer = {
-                "kind": "observation",
-                "listener": {
-                    "type": "model" if originating_app != "akousmata" else "human",
-                    "id": originating_app[:512],
-                },
-                "time_basis": "unanchored",
-                "tiers": _extract_observation_tiers(record, None),
-            }
-            if not private_account:
-                _enrich_observation_metadata(obs_layer, original, None, listening_id_to_layer)
-            if media_entries or media_files:
-                obs_layer["media_ref"] = "m0"
-            if isinstance(record.get("summary"), str) and record["summary"].strip():
-                obs_layer["summary"] = record["summary"].strip()[:8192]
-            if feature_refs_for_obs:
-                obs_layer["feature_refs"] = feature_refs_for_obs
-            _, manifest = auditum.append_layer(
-                work_dir,
-                obs_layer,
-                parent_ids=[genesis_id],
-                created_at=created_at,
-                features=features_to_attach or None,
-                signing_private_key=signing_private_key,
-                signer_label=signer_label,
-                signature_purpose="authorship" if signing_private_key else None,
-                include_markdown=include_markdown,
-            )
-            attached_features = True
+
+            # Emit dedicated model observation layers for any unclaimed listening namespaces
+            # that carry embeddings or offloaded DSP features, keeping them off human layers.
+            for rem_ns in sorted(set(json_refs_by_ns) | set(std_refs_by_ns)):
+                rem_refs = json_refs_by_ns.pop(rem_ns, []) + std_refs_by_ns.pop(rem_ns, [])
+                if not rem_refs:
+                    continue
+                rem_layer: dict[str, Any] = {
+                    "kind": "observation",
+                    "listener": {"type": "model", "id": rem_ns[:512]},
+                    "time_basis": "unanchored",
+                    "tiers": _extract_observation_tiers(record, rem_ns, strict_namespace=True),
+                }
+                if not restrict_public_enrichment:
+                    _enrich_observation_metadata(
+                        rem_layer,
+                        sanitized_record,
+                        rem_ns,
+                        listening_id_to_layer,
+                        strict_namespace=True,
+                    )
+                if media_entries or media_files:
+                    rem_layer["media_ref"] = "m0"
+                _append_observation(rem_layer, rem_refs, obs_created_at=created_at)
+
+            if unscoped_json_refs or unscoped_std_refs:
+                unscoped_layer: dict[str, Any] = {
+                    "kind": "observation",
+                    "listener": {"type": "model", "id": originating_app[:512]},
+                    "time_basis": "unanchored",
+                    "tiers": [],
+                }
+                if media_entries or media_files:
+                    unscoped_layer["media_ref"] = "m0"
+                _append_observation(
+                    unscoped_layer,
+                    unscoped_json_refs + unscoped_std_refs,
+                    obs_created_at=created_at,
+                )
+        else:
+            combined_refs: list[dict[str, Any]] = []
+            for ns in sorted(set(json_refs_by_ns) | set(std_refs_by_ns)):
+                combined_refs.extend(json_refs_by_ns.get(ns, []))
+                combined_refs.extend(std_refs_by_ns.get(ns, []))
+            combined_refs.extend(unscoped_json_refs)
+            combined_refs.extend(unscoped_std_refs)
+            if clean_listening or combined_refs:
+                obs_layer = {
+                    "kind": "observation",
+                    "listener": {
+                        "type": "model" if originating_app != "akousmata" else "human",
+                        "id": originating_app[:512],
+                    },
+                    "time_basis": "unanchored",
+                    "tiers": _extract_observation_tiers(record, None),
+                }
+                if not restrict_public_enrichment:
+                    _enrich_observation_metadata(
+                        obs_layer,
+                        sanitized_record,
+                        None,
+                        listening_id_to_layer,
+                    )
+                if media_entries or media_files:
+                    obs_layer["media_ref"] = "m0"
+                if isinstance(record.get("summary"), str) and record["summary"].strip():
+                    obs_layer["summary"] = record["summary"].strip()[:8192]
+                _append_observation(obs_layer, combined_refs, obs_created_at=created_at)
 
         # 7. Append Core dispute layer(s)
         for dis in aud_block.get("disagreements") or []:
@@ -1853,6 +2187,11 @@ def akousma_to_auditum(
         # 11. Verify fail-closed before emitting bytes or writing output
         report = auditum.verify(work_dir, verify_signatures=bool(signing_private_key))
         report.raise_if_invalid()
+        if not include_audio:
+            final_container = load_container(work_dir, limits=ARCHIVE_LIMITS)
+            final_layers, _ = _extract_layers_and_disclosures(final_container)
+            if has_inline_audio_payload(final_layers):
+                raise ValueError("Finalized public layers must not carry inline audio when include_audio=False")
 
         if output_path is None:
             packed_tmp = Path(tmp_str) / "out.auditum"
@@ -2205,17 +2544,17 @@ def _summary(report, container, archive_sha256):
     genesis_layer = layers.get(genesis_id)
 
     akousma_id: str | None = None
-    is_sfl_akousma = AUDITUM_AKOUSMA_PROFILE_ID in manifest.get("profiles", [])
+    is_sfl_akousma = False
     if isinstance(genesis_layer, dict):
         sfl_ext = (genesis_layer.get("ext") or {}).get(AUDITUM_AKOUSMA_PROFILE_ID)
-        if isinstance(sfl_ext, dict) and isinstance(sfl_ext.get("akousma_id"), str):
+        if (
+            isinstance(sfl_ext, dict)
+            and not validate_auditum_akousma_profile(sfl_ext)
+            and isinstance(sfl_ext.get("akousma_id"), str)
+            and sfl_ext["akousma_id"].strip()
+        ):
             akousma_id = sfl_ext["akousma_id"]
             is_sfl_akousma = True
-    if akousma_id is None:
-        for lid in manifest.get("logical_ids") or []:
-            if isinstance(lid, str) and lid.startswith(_AKOUSMA_URN_PREFIX):
-                akousma_id = lid.removeprefix(_AKOUSMA_URN_PREFIX)
-                break
 
     listener_kinds_set: set[str] = set()
     has_disputes = False

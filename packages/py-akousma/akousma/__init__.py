@@ -2225,7 +2225,11 @@ class AkousmataStore(ArchiveStore):
         from copy import deepcopy
         from auditum.jcs import sha256_jcs
 
-        from .auditum_bridge import _nonfinite, canonical_legacy_sha256
+        from .auditum_bridge import (
+            _nonfinite,
+            _validate_relation_ranges_in_payload,
+            canonical_legacy_sha256,
+        )
 
         if kind not in OVERLAY_KINDS:
             raise ValueError(f"append_overlay: unknown kind {kind!r}. Valid kinds: {', '.join(OVERLAY_KINDS)}")
@@ -2233,6 +2237,8 @@ class AkousmataStore(ArchiveStore):
             raise ValueError("append_overlay: actor must be a non-empty string")
         if not isinstance(payload, dict) or _nonfinite(payload):
             raise ValueError("append_overlay: payload must be a finite JSON object")
+        if kind == "relation":
+            _validate_relation_ranges_in_payload(payload)
         if reason is not None and (not isinstance(reason, str) or not reason.strip()):
             raise ValueError("append_overlay: reason must be a non-empty string when provided")
 
