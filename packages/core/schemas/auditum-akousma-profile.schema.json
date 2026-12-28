@@ -435,6 +435,15 @@
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
     },
+    "overlay_target_bindings": {
+      "type": "array",
+      "description": "SHA-256 commitments binding verified earlier targets and overlay identities to this canonical base.",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
+    },
     "offloaded_features": {
       "type": "array",
       "items": {

@@ -1,6 +1,9 @@
 """Cross-version identity, disclosure policy and durable archive lifecycle."""
+import base64
 import hashlib
+import io
 import json
+import wave
 from pathlib import Path
 
 import auditum
@@ -612,3 +615,102 @@ def test_feature_restore_requires_the_original_placeholder():
     with pytest.raises(ValueError, match="binding"):
         bridge._restore_offloaded_features(record, [item], {name: raw})
     assert record["capture"]["seconds"] == 30
+
+
+def test_inline_audio_is_owner_only_and_requires_retained_embedded_audio(tmp_path):
+    wav = io.BytesIO()
+    with wave.open(wav, "wb") as output:
+        output.setparams((1, 2, 16000, 0, "NONE", ""))
+        output.writeframes(bytes(range(256)) * 3)
+    data = wav.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    encoded = base64.b64encode(data).decode()
+    with AkousmataStore(tmp_path / "host") as host:
+        record = base(uri=host.put_audio(data), content_hash=digest)
+        record["created_at"] = "2020-01-01T00:00:00Z"
+        record["extensions"]["capture"] = {
+            "wav_base64": encoded, "audio_base64": encoded, "other": ["data:audio/wav;base64," + encoded],
+            "private_notes": {"pcm_base64": "hidden-pcm"}, "raw_audio": [193731, 193732],
+        }
+        record["capture"] = {"direction": "live", "audio_bytes": [295961, 295962]}
+        record["audio_base64"] = encoded
+        record["extras"] = [{"name": "track", "key": "opus_base64", "value": "hidden-opus"},
+                            {"attachment": encoded}, {"other": "DATA:AUDIO/ogg;base64,hidden-uri"}]
+        rid = host.put(record)
+        overlay = host.append_overlay(rid, kind="annotation", payload={
+            "raw": [{"wav_base64": encoded, "audio_data": "hidden-audio", "flacBase64": "hidden-flac"}],
+        })
+        def assert_clean(path, owner=False):
+            c = auditum.load_container(path)
+            for name, payload in c.payloads.items():
+                if owner and name.startswith("disclosures/"):
+                    continue
+                assert encoded.encode() not in payload and b"hidden-" not in payload
+                assert b"193731" not in payload and b"295961" not in payload
+                assert b"data:audio/" not in payload.lower()
+        full = tmp_path / "full.auditum"
+        host.export_record_as_auditum(rid, full)
+        assert_clean(full, owner=True)
+        assert bridge.auditum_to_akousma(full, verify_legacy_digest=True) == record
+        assert bridge.auditum_extract_overlays(full) == [overlay]
+        for i, opts in enumerate((
+            {"include_audio": False}, {"media_status": "withheld"}, {"media_status": "ephemeral_local"},
+            {"target_projection": "absent"}, {"target_projection": "redacted", "include_audio": False},
+            {"target_projection": "thin", "external_resolvers": ["cas:sha256:" + digest]},
+        )):
+            out = tmp_path / f"filtered-{i}.auditum"
+            host.export_record_as_auditum(rid, out, **opts)
+            assert_clean(out)
+        with pytest.raises(ValueError, match="inline audio"):
+            host.export_record_as_auditum(rid, target_projection="thin", include_audio=False,
+                                           external_resolvers=["data:audio/wav;base64," + encoded])
+        grant = tmp_path / "grant"
+        host.export_record_as_auditum(rid, grant, media_release_audience="research")
+        assert_clean(grant)
+        summary = host.put_auditum(grant)
+        release_successor(grant, summary, revoked=True, at="2020-01-02T00:00:00Z")
+        host.put_auditum(grant)
+        assert host.media_revoked(rid, digest, audience="research")
+        for projection in ("full", "absent", "redacted"):
+            out = tmp_path / f"withdrawn-{projection}.auditum"
+            host.export_record_as_auditum(rid, out, include_audio=False, target_projection=projection,
+                                           media_release_audience="research")
+            assert_clean(out)
+        assert host.get(rid) == record and host.list_overlays(rid) == [overlay]
+
+
+def test_redacted_overlay_proof_binds_the_exact_edit_and_canonical_base(tmp_path, monkeypatch):
+    with AkousmataStore(tmp_path / "source") as source, AkousmataStore(tmp_path / "second") as second, \
+            AkousmataStore(tmp_path / "third") as third, AkousmataStore(tmp_path / "fourth") as fourth:
+        record = base(uri="file:///never-disclose-this.wav")
+        rid = source.put(record)
+        overlay = source.append_overlay(rid, kind="summary_rename", payload={"summary": "public edit"})
+        second.put_auditum(source.export_record_as_auditum(rid), import_akousma=True)
+        assert "uri" not in second.get(rid)["audio"]
+        for i, (sender, recipient) in enumerate(((second, third), (third, fourth))):
+            path = tmp_path / f"hop-{i}.auditum"
+            sender.export_record_as_auditum(rid, path, target_projection="redacted", include_audio=False)
+            c = auditum.load_container(path)
+            layers, disclosures = bridge._extract_layers_and_disclosures(c)
+            assert not disclosures and b"never-disclose-this" not in b"".join(c.payloads.values())
+            profile = layers[c.manifest["genesis_id"]]["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+            [binding] = profile["overlay_target_bindings"]
+            assert len(binding) == 64 and bytes.fromhex(binding)
+            recipient.put_auditum(path, import_akousma=True)
+            assert recipient.get(rid) == second.get(rid)
+            assert recipient.list_overlays(rid) == [overlay]
+            assert recipient.effective_record(rid)["summary"] == "public edit"
+
+        # Even a self-consistent overlay with a fresh ID cannot reuse the commitment.
+        original = bridge._extract_overlays_from_layers
+        def substitute(layers, disclosures):
+            [changed] = original(layers, disclosures)
+            changed.pop("overlay_id")
+            changed["payload"]["summary"] = "substituted"
+            changed["overlay_id"] = auditum.sha256_jcs(changed)
+            return [changed]
+        monkeypatch.setattr(bridge, "_extract_overlays_from_layers", substitute)
+        with AkousmataStore(tmp_path / "unrelated") as other:
+            with pytest.raises(ValueError, match="overlay identity or target"):
+                other.put_auditum(path, import_akousma=True)
+            assert not other.get(rid) and not other.list_auditums()

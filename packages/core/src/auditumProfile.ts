@@ -110,6 +110,7 @@ export interface AuditumAkousmaProfile {
   annotations?: Record<string, unknown>;
   extensions?: Record<string, unknown>;
   legacy_source_sha256?: string;
+  overlay_target_bindings?: string[];
   disclosure_bindings?: Array<{
     disclosure_id: string;
     category: string;

@@ -271,6 +271,84 @@ def _sanitize_covenant_block(raw_cov: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_AUDIO_FIELD = re.compile(
+    r"(?:(?:audio|wav|wave|flac|mp3|ogg|opus|pcm|aiff|m4a)(?:base64|b64|bytes|data)|rawaudio)"
+)
+_INLINE_AUDIO = re.compile(r"data:audio/", re.IGNORECASE)
+
+
+def _audio_field(key):
+    return isinstance(key, str) and bool(_AUDIO_FIELD.fullmatch(re.sub(r"[^a-z0-9]", "", key.lower())))
+
+
+def _audio_string(value):
+    if not isinstance(value, str):
+        return False
+    # Recognizable base64 headers also cover mislabeled copies in free-form fields.
+    return bool(_INLINE_AUDIO.search(value)) or (
+        len(value) >= 24 and value.lstrip().startswith(("UklGR", "T2dnUw", "ZkxhQ", "SUQz", "Rk9ST"))
+    )
+
+
+def _inline_field(parent, key, value):
+    return (_audio_field(key) or _audio_string(value)
+            or (key == "value" and any(_audio_field(parent.get(k)) for k in ("key", "namespace"))))
+
+
+def _split_inline_audio(root):
+    """Remove inline sound before private fields, DSP features or prose are derived."""
+    entries = []
+
+    def visit(value, path):
+        if isinstance(value, dict):
+            out = {}
+            for key, item in value.items():
+                child = [*path, key]
+                if _audio_string(key):
+                    raise ValueError("Inline audio cannot be used as a field name")
+                if _inline_field(value, key, item):
+                    entries.append({"path": child, "value": item})
+                else:
+                    out[key] = visit(item, child)
+            return out
+        if isinstance(value, list):
+            out = []
+            for index, item in enumerate(value):
+                child = [*path, str(index)]
+                if _audio_string(item):
+                    entries.append({"path": child, "value": item})
+                    out.append("")  # Keep all subsequent list paths stable.
+                else:
+                    out.append(visit(item, child))
+            return out
+        return value
+
+    return visit(root, []), entries
+
+
+def _restore_inline_audio(record, entries):
+    for entry in entries:
+        path, value = entry["path"], entry["value"]
+        if not isinstance(path, list) or not path or not all(isinstance(p, str) for p in path):
+            raise ValueError("Invalid inline audio path")
+        parent = record
+        for part in path[:-1]:
+            if isinstance(parent, list) and part.isdecimal() and int(part) < len(parent):
+                parent = parent[int(part)]
+            elif isinstance(parent, dict) and part in parent:
+                parent = parent[part]
+            else:
+                raise ValueError("Missing inline audio parent")
+        key = path[-1]
+        if isinstance(parent, dict) and key not in parent and _inline_field(parent, key, value):
+            parent[key] = deepcopy(value)
+        elif (isinstance(parent, list) and key.isdecimal() and int(key) < len(parent)
+              and parent[int(key)] == "" and _audio_string(value)):
+            parent[int(key)] = value
+        else:
+            raise ValueError("Invalid inline audio binding")
+
+
 def _extract_private_entries(
     obj: Any,
     path: list[str],
@@ -582,8 +660,12 @@ def _prepare_overlay_disclosures(
     record_authority: str,
     fallback_created_at: str,
     private_account: bool = False,
+    keep_inline_audio: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Extract sensitive overlay payload fields into Merkle-isolated owner_local disclosures."""
+    cleaned, inline = _split_inline_audio(overlay)
+    if not keep_inline_audio:
+        overlay = cleaned
     raw_payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
     sanitized_payload, location_entries, private_entries = _split_overlay_sensitive_fields(raw_payload)
     overlay_created_at = _normalize_rfc3339(overlay.get("created_at") or fallback_created_at)
@@ -620,11 +702,11 @@ def _prepare_overlay_disclosures(
             "target_field": target_field,
         })
 
-    if private_account or _contains_features(raw_payload):
+    if private_account or inline or _contains_features(raw_payload):
         # The actor, reason and free-form edits may each identify the listener.
         # Keep the whole body together so an owner can verify the original id.
         _restore_private_entries(sanitized_payload, location_entries + private_entries)
-        body = {"payload": sanitized_payload, "actor": overlay["actor"]}
+        body = {"payload": sanitized_payload, "actor": overlay.get("actor", "local-curator")}
         if "reason" in overlay:
             body["reason"] = overlay["reason"]
         _add_overlay_disc("private_note", "overlay.private_body", "private_body", [body])
@@ -770,10 +852,14 @@ def akousma_to_auditum(
     destination = (export_context or {}).get("destination_audience", media_release_audience)
     if media_release_audience and destination != media_release_audience:
         raise ValueError("Media release audience differs from export destination")
+    if _split_inline_audio([destination, authority, media_release_authority, media_release_basis,
+                            signer_label, external_resolvers, strip_audiences])[1]:
+        raise ValueError("Export metadata must not carry inline audio")
     if store is not None and store.forgotten(record["akousma_id"]):
         raise ValueError("Cannot export a forgotten akousma")
-    record = _extract_private_entries({k: v for k, v in record.items() if k != "location"},
-                                      [], private_entries, private_account)
+    record, inline_audio = _split_inline_audio(record)
+    location = record.pop("location", None)
+    record = _extract_private_entries(record, [], private_entries, private_account)
     # Scan before deriving the profile, observation tiers or public metadata.
     offloaded_records = []
     feature_blobs = {}
@@ -817,8 +903,8 @@ def akousma_to_auditum(
             "target_field": target_field,
         })
 
-    if isinstance(original.get("location"), dict):
-        _add_disclosure("owner_local", "location", "location", {"location": deepcopy(original["location"])})
+    if isinstance(location, dict):
+        _add_disclosure("owner_local", "location", "location", {"location": location})
     clean_listening = record.get("listening") or {}
     clean_annotations = record.get("annotations") or {}
     clean_extensions = record.get("extensions") or {}
@@ -943,10 +1029,19 @@ def akousma_to_auditum(
                 "attributed_to": attr,
             })
 
+    keep_inline_audio = bool(
+        embedded_media_sha and include_audio and not nonlocal_export and destination in (None, "owner_local")
+        and prov.get("consent_status") not in ("restricted", "denied", "revoked")
+    )
+    if inline_audio and keep_inline_audio:
+        _add_disclosure("owner_local", "other", "audio.inline", {"entries": inline_audio})
+
+    target_bindings = []
     if overlays and store is not None:
         targets = {ov["target_record_sha256"] for ov in overlays}
         history = store.overlay_target_history(original, targets)
-        if history:
+        target_bindings = store.overlay_target_bindings(original, overlays, history)
+        if history and (keep_inline_audio or not _split_inline_audio(history)[1]):
             _add_disclosure("owner_local", "other", "overlay.target_history", {"overlay_targets": history})
 
     # 4. Build and validate the org.sonicfieldlabs.akousma/1 extension payload
@@ -982,6 +1077,8 @@ def akousma_to_auditum(
         profile_payload["covenant"] = _sanitize_covenant_block(raw_cov)
     if isinstance(record.get("auditum"), dict):
         profile_payload["auditum"] = deepcopy(record["auditum"])
+    if target_bindings:
+        profile_payload["overlay_target_bindings"] = target_bindings
     if offloaded_records:
         profile_payload["offloaded_features"] = offloaded_records
     if disclosure_bindings:
@@ -1027,6 +1124,7 @@ def akousma_to_auditum(
                 record_authority=record_authority,
                 fallback_created_at=created_at,
                 private_account=private_account,
+                keep_inline_audio=keep_inline_audio,
             ),
         )
         for ov in ordered_overlays
@@ -1697,6 +1795,16 @@ def _decode_akousma(container, *, verify_legacy_digest=False, apply_overlays=Fal
             _restore_private_entries(record, payload["private_entries"])
         elif target == "audio.uri" and isinstance(payload.get("audio_uri"), str) and isinstance(record.get("audio"), dict):
             record["audio"]["uri"] = payload["audio_uri"]
+
+    # Restore after all private parents have been reconstructed. Inline
+    # sound can never replace a public field or serve as a local locator.
+    for binding in profile.get("disclosure_bindings") or []:
+        did = binding["disclosure_id"]
+        if binding["target_field"] == "audio.inline" and did in disclosures:
+            disc = disclosures[did]
+            if disc["audience"] != "owner_local" or did not in genesis_layer.get("disclosures", []):
+                raise ValueError("Invalid inline audio disclosure")
+            _restore_inline_audio(record, disc["payload"]["entries"])
 
     if record["akousma_id"] != profile["akousma_id"] or record["schema_version"] != profile["schema_version"]:
         raise ValueError("Disclosures cannot redefine the canonical identity")

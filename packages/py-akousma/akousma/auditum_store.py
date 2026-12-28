@@ -426,6 +426,51 @@ class ArchiveStore:
         return history
 
     @staticmethod
+    def _overlay_binding(base_digest, target_digest, overlay_id):
+        # Bind the exact attested overlay (including actor, timestamp, parents
+        # and payload), not every edit pointing at the same earlier record.
+        return bridge.sha256_jcs_hex({
+            "base_sha256": base_digest, "target_sha256": target_digest, "overlay_id": overlay_id,
+        })
+
+    def overlay_target_bindings(self, record, overlays, history):
+        """Commit only proven transitions or identical previously admitted commitments."""
+        base = bridge.canonical_legacy_sha256(record)
+        pins = {base, bridge._historical_sha256(record)}
+        bindings = set()
+        prior = None
+        for ov in overlays:
+            target = ov["target_record_sha256"]
+            if target in pins:
+                continue
+            oid = ov["overlay_id"]
+            if (ov["target_akousma_id"] != record["akousma_id"]
+                    or auditum.sha256_jcs({k: v for k, v in ov.items() if k != "overlay_id"}) != oid):
+                raise ValueError("Invalid overlay identity or target")
+            link = self._overlay_binding(base, target, oid)
+            if target not in history:
+                if prior is None:
+                    prior = self._indexed_overlay_bindings(record["akousma_id"], base)
+                if link not in prior:
+                    raise ValueError("Unavailable overlay target proof")
+            bindings.add(link)
+        return sorted(bindings)
+
+    def _indexed_overlay_bindings(self, rid, base):
+        bindings = set()
+        for (gid,) in self.conn.execute(
+            "SELECT genesis_id FROM auditum_records WHERE akousma_id=? AND is_sfl_akousma=1", (rid,)
+        ).fetchall():
+            try:
+                _, _, _, layers, _ = self.verified_auditum(gid)
+                profile = layers[gid]["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+            except (KeyError, ValueError, OSError):
+                continue
+            if profile.get("akousma_id") == rid and profile.get("legacy_source_sha256") == base:
+                bindings.update(profile.get("overlay_target_bindings", ()))
+        return bindings
+
+    @staticmethod
     def _verified_target_history(rec, genesis, profile, disclosures):
         target_history = {}
         for binding in profile.get("disclosure_bindings", []):
@@ -498,8 +543,11 @@ class ArchiveStore:
             raise ValueError("Canonical import requires a spectral or representation-aware store adapter")
         original_sha = bridge.canonical_legacy_sha256(rec)
         pins = {original_sha, bridge._historical_sha256(rec)}
+        bindings = set()
         if any(d["digest"] == original_sha and d["canonicalization"] == "rfc8785-jcs"
                for d in layers[gid].get("legacy_digests", [])):
+            if profile.get("legacy_source_sha256") == original_sha:
+                bindings.update(profile.get("overlay_target_bindings", ()))
             pins.update(d["digest"] for d in layers[gid]["legacy_digests"]
                         if d["canonicalization"] == bridge.HISTORICAL_CANONICALIZATION)
         source_fields = bridge._target_fields(rec)
@@ -535,10 +583,12 @@ class ArchiveStore:
         for ov in bridge._extract_overlays_from_layers(layers, disclosures):
             oid = ov.pop("overlay_id")
             target = ov["target_record_sha256"]
-            if (ov["target_akousma_id"] != rid or (target not in pins and target not in target_history)
+            private_proof = target in pins or target in target_history
+            public_proof = self._overlay_binding(original_sha, target, oid) in bindings
+            if (ov["target_akousma_id"] != rid or not (private_proof or public_proof)
                     or ov["kind"] not in OVERLAY_KINDS or auditum.sha256_jcs(ov) != oid):
                 raise ValueError("Invalid overlay identity or target")
-            if target != bridge.canonical_legacy_sha256(rec):
+            if private_proof and target != bridge.canonical_legacy_sha256(rec):
                 self._remember_target(rid, target, target_history.get(target, source_fields))
             self.conn.execute("""INSERT OR IGNORE INTO record_overlays
                 (overlay_id,target_akousma_id,target_record_sha256,parent_overlay_ids,kind,created_at,
