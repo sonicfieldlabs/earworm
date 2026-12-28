@@ -320,12 +320,12 @@ def _is_mpeg_or_adts_header(prefix: bytes) -> bool:
     if version_id == 1:
         return False
     if layer == 0:
-        # ADTS AAC: 12-bit syncword 0xFFF (version_id in {2, 3}) -> FF F0/F1/F8/F9
-        return version_id in (2, 3)
-    # MPEG-1 Layer I non-CRC (FF FF): require non-0xFF third byte to avoid all-0xFF fill.
-    if b1 == 0xFF and b2 == 0xFF:
-        return False
-    return True
+        # ADTS AAC (ISO/IEC 13818-7): 12-bit sync 0xFFF, sampling_frequency_index 0..12
+        return version_id in (2, 3) and ((b2 >> 2) & 0x0F) < 13
+    # MPEG Audio (ISO/IEC 11172-3 / 13818-3): invalid bitrate_index=15, reserved sample_rate_index=3
+    bitrate_idx = (b2 >> 4) & 0x0F
+    sample_rate_idx = (b2 >> 2) & 0x03
+    return bitrate_idx != 0x0F and sample_rate_idx != 0x03
 
 
 def _media_header(prefix: bytes) -> bool:

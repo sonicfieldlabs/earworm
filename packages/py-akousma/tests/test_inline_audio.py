@@ -131,7 +131,9 @@ def test_normal_metadata_and_invalid_encodings_are_not_audio():
     }
     for raw in (b"RIFF0123WEBP" + bytes(32), b"FORM1234ILBM" + bytes(32), b"1234ftypavif" + bytes(32),
                 b"OggS" + bytes(11), b"ID3", b"\xff\xf1", b"\x1a\x45\xdf\xa3" + bytes(10),
-                b"\xff" * 32, b"\xff\xe9\x90\x00" + bytes(32), b"\xff\xe0\x90\x00" + bytes(32)):
+                b"\xff" * 32, b"\xff\xe9\x90\x00" + bytes(32), b"\xff\xe0\x90\x00" + bytes(32),
+                b"\xff\xfb\x9c\x00" + bytes(32), b"\xff\xfa\xf0\x00" + bytes(32),
+                b"\xff\xe3\x1c\x00" + bytes(32), b"\xff\xf1\x3c\x00" + bytes(32)):
         ordinary["ids"].append(base64.b64encode(raw).decode())
     valid = base64.b64encode(_WEBM).decode()
     ordinary["ids"].extend([valid[:64] + "!", valid[:64] + "a", valid[:64] + "=junk", valid + "==="])
