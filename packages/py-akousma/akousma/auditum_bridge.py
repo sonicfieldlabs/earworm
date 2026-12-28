@@ -16,6 +16,8 @@ Implements the opt-in ``org.sonicfieldlabs.akousma/1`` profile over vendor-agnos
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import math
@@ -26,6 +28,7 @@ import tempfile
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -271,28 +274,101 @@ def _sanitize_covenant_block(raw_cov: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-_AUDIO_FIELD = re.compile(
-    r"(?:(?:audio|wav|wave|flac|mp3|ogg|opus|pcm|aiff|m4a)(?:base64|b64|bytes|data)|rawaudio)"
+_AUDIO_FORMAT = (
+    r"(?:wav|wave|flac|mp3|ogg|oga|opus|webm|weba|vorbis|m4a|m4b|aac|aiff|aif|aifc|caf|mp4|"
+    r"mka|mkv|alac|pcm(?:[_-]?[suf]\d{1,2}(?:le|be)?)?|amr|wma|audio|sound|clip|recording|sample)"
 )
-_INLINE_AUDIO = re.compile(r"data:audio/", re.IGNORECASE)
+_BINARY_TOKEN = r"(?:base[_-]?64|b64|bytes|data|blob|payload|raw|encoded|inline|content|buf|buffer|samples)"
+_AUDIO_FIELD = re.compile(
+    rf"(?<![a-z0-9])(?:{_AUDIO_FORMAT}[^a-z0-9]*{_BINARY_TOKEN}|{_BINARY_TOKEN}[^a-z0-9]*{_AUDIO_FORMAT})(?=$|[./:])",
+    re.IGNORECASE | re.ASCII,
+)
+_INLINE_AUDIO = re.compile(r"data:(?:audio/|(?:video/webm|application/ogg)(?=[;,\s]|$))", re.IGNORECASE)
+_BASE64_URI = re.compile(r"^\s*data:[^,\s]*;base64,", re.IGNORECASE)
+_BASE64 = re.compile(r"[a-zA-Z0-9+/_-]+={0,2}")
+_MEDIA_SIGNATURES = (
+    b"fLaC", b"OggS", b"OpusHead", b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2", b"\xff\xf1", b"\xff\xf9",
+    b"\x1a\x45\xdf\xa3", b"caff", b"#!AMR\n", b"#!AMR-WB\n", bytes.fromhex("3026b2758e66cf11a6d900aa0062ce6c"),
+)
+_MEDIA_BRANDS = {b"M4A ", b"M4B ", b"mp41", b"mp42", b"isom", b"iso2", b"qt  ", b"alac"}
 
 
-def _audio_field(key):
-    return isinstance(key, str) and bool(_AUDIO_FIELD.fullmatch(re.sub(r"[^a-z0-9]", "", key.lower())))
+def _audio_field(key, value=None):
+    if not isinstance(key, str):
+        return False
+    # Include qualified names and historically accepted punctuation variants.
+    return (
+        key.casefold() == "pcm" or (key == "samples" and isinstance(value, list))
+        or bool(_AUDIO_FIELD.search(key))
+        or bool(_AUDIO_FIELD.fullmatch(re.sub(r"[^a-z0-9]", "", key.lower())))
+    )
+
+
+def _media_header(prefix: bytes) -> bool:
+    if len(prefix) < 16:
+        return False
+    return (
+        prefix.startswith(_MEDIA_SIGNATURES)
+        or (prefix[:4] in (b"RIFF", b"RIFX", b"RF64", b"BW64") and prefix[8:12] == b"WAVE")
+        or (prefix[:4] == b"FORM" and prefix[8:12] in (b"AIFF", b"AIFC"))
+        or (prefix[4:8] == b"ftyp" and (prefix[8:12] in _MEDIA_BRANDS or prefix[8:11] == b"3gp"))
+    )
 
 
 def _audio_string(value):
     if not isinstance(value, str):
         return False
-    # Recognizable base64 headers also cover mislabeled copies in free-form fields.
-    return bool(_INLINE_AUDIO.search(value)) or (
-        len(value) >= 24 and value.lstrip().startswith(("UklGR", "T2dnUw", "ZkxhQ", "SUQz", "Rk9ST"))
-    )
+    if _INLINE_AUDIO.search(value):
+        return True
+    if len(value) < 22 or (len(value) == 64 and _SHA256_HEX_RE.fullmatch(value.lower())):
+        return False
+    # A generic MIME type (e.g. application/octet-stream) needs the same sniff.
+    if uri := _BASE64_URI.match(value):
+        value = value[uri.end():]
+    # Decode at most 48 bytes. Only scan the complete encoding for validity
+    # after a signature matches, without decoding a second copy of the stream.
+    prefix = value[:64]
+    if re.search(r"\s", prefix):
+        prefix = "".join(islice((c for c in value if not c.isspace()), 64))
+    try:
+        header = base64.b64decode(prefix + "=" * (-len(prefix) % 4), altchars=b"-_", validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    if not _media_header(header):
+        return False
+    token = re.sub(r"\s+", "", value)
+    return (len(token) % 4 != 1 and (not token.endswith("=") or len(token) % 4 == 0)
+            and bool(_BASE64.fullmatch(token)))
+
+
+def is_inline_audio_entry(key: str, value: Any) -> bool:
+    """Classify one field by its label or its direct value, without walking children."""
+    return _audio_field(key, value) or _audio_string(value)
 
 
 def _inline_field(parent, key, value):
-    return (_audio_field(key) or _audio_string(value)
-            or (key == "value" and any(_audio_field(parent.get(k)) for k in ("key", "namespace"))))
+    if is_inline_audio_entry(key, value):
+        return True
+    if key != "value":
+        return False
+    # Overlays and detached disclosures may store the field label separately.
+    labels = [parent.get("key"), parent.get("namespace")]
+    if isinstance(parent.get("path"), list):
+        labels.extend(parent["path"])
+    return any(_audio_field(k, value) for k in labels)
+
+
+def has_inline_audio_payload(value: Any) -> bool:
+    """Detect inline media in JSON, including arrays, overlays and detached disclosures."""
+    if isinstance(value, dict):
+        return any(
+            _audio_string(key) or _inline_field(value, key, item)
+            or (isinstance(item, (dict, list)) and has_inline_audio_payload(item))
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(has_inline_audio_payload(item) for item in value)
+    return _audio_string(value)
 
 
 def _split_inline_audio(root):
@@ -852,8 +928,10 @@ def akousma_to_auditum(
     destination = (export_context or {}).get("destination_audience", media_release_audience)
     if media_release_audience and destination != media_release_audience:
         raise ValueError("Media release audience differs from export destination")
-    if _split_inline_audio([destination, authority, media_release_authority, media_release_basis,
-                            signer_label, external_resolvers, strip_audiences])[1]:
+    if has_inline_audio_payload([
+        destination, authority, media_release_authority, media_release_basis, signer_label,
+        external_resolvers, strip_audiences,
+    ]):
         raise ValueError("Export metadata must not carry inline audio")
     if store is not None and store.forgotten(record["akousma_id"]):
         raise ValueError("Cannot export a forgotten akousma")
@@ -1041,7 +1119,7 @@ def akousma_to_auditum(
         targets = {ov["target_record_sha256"] for ov in overlays}
         history = store.overlay_target_history(original, targets)
         target_bindings = store.overlay_target_bindings(original, overlays, history)
-        if history and (keep_inline_audio or not _split_inline_audio(history)[1]):
+        if history and (keep_inline_audio or not has_inline_audio_payload(history)):
             _add_disclosure("owner_local", "other", "overlay.target_history", {"overlay_targets": history})
 
     # 4. Build and validate the org.sonicfieldlabs.akousma/1 extension payload
@@ -1950,6 +2028,8 @@ __all__ = [
     "HISTORICAL_CANONICALIZATION",
     "FEATURE_OFFLOAD_THRESHOLD_BYTES",
     "canonical_legacy_sha256",
+    "has_inline_audio_payload",
+    "is_inline_audio_entry",
     "load_auditum_akousma_profile_schema",
     "validate_auditum_akousma_profile",
     "akousma_to_auditum",
