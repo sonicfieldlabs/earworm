@@ -570,8 +570,17 @@ def _verify_target(record, digest, fields):
         raise ValueError("Invalid overlay target proof")
 
 
+_RANGE_PAIR_KEYS = frozenset({
+    "source_time_range_ms", "target_time_range_ms", "time_range_ms", "window_ms", "aperture_hz",
+})
+
+
 def _is_feature(key, value):
     if not isinstance(value, (list, dict)):
+        return False
+    if key in _RANGE_PAIR_KEYS and isinstance(value, list) and len(value) == 2 and all(
+        type(item) in (int, float) for item in value
+    ):
         return False
     if key in _FEATURE_OFFLOAD_KEYS or key.lower() in {
         "mfcc", "chroma", "spectrum", "spectral_features", "feature_vector", "featurevector",
@@ -658,6 +667,198 @@ def _restore_offloaded_features(
         if cur != expected or hashlib.sha256(raw).hexdigest() != match[1]:
             raise ValueError("Offloaded feature binding mismatch")
         parent[key] = json.loads(raw.decode("utf-8"))
+
+
+def _collect_standard_embeddings(record: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, tuple[bytes, str, str]]]:
+    """Emit standardized float32 embedding features for any valid Earworm embeddings.
+
+    Keeps the lossless JSON feature offloading untouched so canonical restoration
+    stays bit-exact while exposing cross-compatible `features/sha256/*.f32` vectors.
+    """
+    from .model_ecology import embedding as parse_embedding
+
+    candidates: list[Any] = []
+    app_ext = (record.get("extensions") or {}).get("akousmata.app")
+    if isinstance(app_ext, dict):
+        candidates.extend([app_ext.get("embedding"), app_ext.get("embedding_vector")])
+    listening = record.get("listening")
+    if isinstance(listening, dict):
+        for ns in sorted(listening.keys()):
+            entry = listening.get(ns)
+            if not isinstance(entry, dict):
+                continue
+            payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+            if isinstance(payload, dict):
+                candidates.extend([payload.get("embedding"), payload.get("embedding_vector")])
+
+    refs: list[dict[str, Any]] = []
+    blobs: dict[str, tuple[bytes, str, str]] = {}
+    seen_shas: set[str] = set()
+    for cand in candidates:
+        if not isinstance(cand, dict) or parse_embedding(cand) is None:
+            continue
+        space = cand["space"]
+        vec = cand["vector"]
+        try:
+            ref, _rel_path, raw = auditum.build_embedding_feature(
+                vec,
+                space,
+                reidentification_risk="medium",
+            )
+        except Exception:
+            continue
+        if ref["sha256"] in seen_shas:
+            continue
+        seen_shas.add(ref["sha256"])
+        refs.append(ref)
+        blobs[ref["sha256"]] = (raw, "f32", ref["mime"])
+    return refs, blobs
+
+
+def _enrich_observation_metadata(
+    obs_layer: dict[str, Any],
+    record: dict[str, Any],
+    namespace: str | None,
+    listening_id_to_layer: dict[str, str],
+) -> None:
+    """Propagate model-native listening metadata into Core v1.0-draft2 observation fields."""
+    listening = record.get("listening")
+    if not isinstance(listening, dict):
+        return
+    namespaces = [namespace] if namespace and namespace in listening else sorted(listening.keys())
+    payloads: list[dict[str, Any]] = []
+    for ns in namespaces:
+        entry = listening.get(ns)
+        if not isinstance(entry, dict):
+            continue
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
+        if isinstance(payload, dict):
+            payloads.append(payload)
+
+    cov = record.get("covenant") if isinstance(record.get("covenant"), dict) else {}
+    cov_sha = _clean_sha256(cov.get("sha256"))
+    if cov_sha and "orientation_sha256" not in obs_layer:
+        obs_layer["orientation_sha256"] = cov_sha
+
+    for payload in payloads:
+        if "listening_mode" not in obs_layer:
+            mode = payload.get("listening_mode") or payload.get("akouo_mode") or payload.get("mode")
+            if isinstance(mode, str) and mode.strip():
+                obs_layer["listening_mode"] = mode.strip()[:128]
+
+        if "orientation_sha256" not in obs_layer:
+            lprof = payload.get("listening_profile") if isinstance(payload.get("listening_profile"), dict) else {}
+            osha = _clean_sha256(payload.get("orientation_sha256") or lprof.get("document_sha256"))
+            if osha:
+                obs_layer["orientation_sha256"] = osha
+
+        # Map earworm/analysis-evidence/v1 or explicit input_rendition into input_rendition
+        if "input_rendition" not in obs_layer:
+            raw_rend = payload.get("input_rendition")
+            view = payload.get("view") if isinstance(payload.get("view"), dict) else None
+            rend: dict[str, Any] = {}
+            if isinstance(raw_rend, dict):
+                for k in ("representation_form", "encoding", "binding_basis"):
+                    if isinstance(raw_rend.get(k), str) and raw_rend[k]:
+                        rend[k] = raw_rend[k]
+                ssha = _clean_sha256(raw_rend.get("submitted_sha256"))
+                if ssha:
+                    rend["submitted_sha256"] = ssha
+                for k in ("sample_rate_hz", "channels", "start_sample", "end_sample"):
+                    v = raw_rend.get(k)
+                    if type(v) is int and v >= 0:
+                        rend[k] = v
+                for k in ("start_ms", "end_ms"):
+                    v = raw_rend.get(k)
+                    if type(v) in (int, float) and v >= 0:
+                        rend[k] = float(v)
+                if isinstance(raw_rend.get("transformations"), list):
+                    tr = [str(x)[:256] for x in raw_rend["transformations"] if isinstance(x, str) and x]
+                    if tr:
+                        rend["transformations"] = tr
+            elif isinstance(view, dict):
+                ssha = _clean_sha256(view.get("content_sha256"))
+                if ssha:
+                    rend["submitted_sha256"] = ssha
+                if type(view.get("sample_rate_hz")) is int and view["sample_rate_hz"] >= 1:
+                    rend["sample_rate_hz"] = view["sample_rate_hz"]
+                if type(view.get("channels")) is int and view["channels"] >= 1:
+                    rend["channels"] = view["channels"]
+                if type(view.get("start_seconds")) in (int, float) and view["start_seconds"] >= 0:
+                    rend["start_ms"] = round(float(view["start_seconds"]) * 1000.0, 3)
+                if type(view.get("end_seconds")) in (int, float) and view["end_seconds"] >= 0:
+                    rend["end_ms"] = round(float(view["end_seconds"]) * 1000.0, 3)
+                if isinstance(view.get("transformations"), list):
+                    tr = [str(x)[:256] for x in view["transformations"] if isinstance(x, str) and x]
+                    if tr:
+                        rend["transformations"] = tr
+            if rend:
+                if "start_sample" in rend and "end_sample" in rend and rend["end_sample"] <= rend["start_sample"]:
+                    rend.pop("end_sample", None)
+                if "start_ms" in rend and "end_ms" in rend and rend["end_ms"] < rend["start_ms"]:
+                    rend.pop("end_ms", None)
+                if "end_sample" in rend and "start_sample" not in rend:
+                    rend.pop("end_sample", None)
+                if "end_ms" in rend and "start_ms" not in rend:
+                    rend.pop("end_ms", None)
+                if rend:
+                    obs_layer["input_rendition"] = rend
+
+        # Map model apparatus fields when present
+        if "apparatus" not in obs_layer:
+            app_in = payload.get("apparatus") if isinstance(payload.get("apparatus"), dict) else {}
+            app_out: dict[str, Any] = {}
+            for src_k, dst_k, limit in (
+                ("provider_id", "provider_id", 128),
+                ("model_id", "model_id", 256),
+                ("requested_model_id", "requested_model_id", 256),
+                ("deployment_id", "deployment_id", 128),
+                ("revision", "revision", 128),
+                ("runtime_backend", "runtime_backend", 64),
+                ("name", "name", 256),
+                ("version", "version", 128),
+            ):
+                val = app_in.get(src_k) if src_k in app_in else payload.get(src_k)
+                if isinstance(val, str) and val.strip():
+                    app_out[dst_k] = val.strip()[:limit]
+            for sha_k in ("weights_sha256", "input_sha256", "prompt_sha256"):
+                val = _clean_sha256(app_in.get(sha_k) if sha_k in app_in else payload.get(sha_k))
+                if val:
+                    app_out[sha_k] = val
+            if app_out:
+                obs_layer["apparatus"] = app_out
+
+        # Map context_policy / context_layer_ids (only referencing layers already present)
+        if "context_policy" not in obs_layer:
+            cpol = payload.get("context_policy")
+            if cpol == "independent":
+                obs_layer["context_policy"] = "independent"
+            elif cpol == "informed":
+                raw_ctx = payload.get("context_layer_ids") or payload.get("context_listening_ids") or []
+                resolved_ctx = [
+                    listening_id_to_layer.get(x, x)
+                    for x in raw_ctx
+                    if isinstance(x, str) and (x in listening_id_to_layer or x in listening_id_to_layer.values())
+                ]
+                resolved_ctx = list(dict.fromkeys(resolved_ctx))
+                if resolved_ctx:
+                    obs_layer["context_policy"] = "informed"
+                    obs_layer["context_layer_ids"] = resolved_ctx
+
+        # Map telemetry when valid
+        if "telemetry" not in obs_layer and isinstance(payload.get("telemetry"), dict):
+            tel_in = payload["telemetry"]
+            if tel_in.get("status") in {"complete", "abstained", "failed", "cancelled"}:
+                tel_out: dict[str, Any] = {"status": tel_in["status"]}
+                for nk in ("latency_ms", "cost_usd"):
+                    v = tel_in.get(nk)
+                    if type(v) in (int, float) and v >= 0:
+                        tel_out[nk] = float(v)
+                for ik in ("input_tokens", "output_tokens"):
+                    v = tel_in.get(ik)
+                    if type(v) is int and v >= 0:
+                        tel_out[ik] = v
+                obs_layer["telemetry"] = tel_out
 
 
 def _extract_observation_tiers(record: dict[str, Any], namespace: str | None) -> list[dict[str, Any]]:
@@ -902,6 +1103,19 @@ def _build_overlay_annotation_layer(
             item: dict[str, Any] = {"relation_type": str(rel["type"])[:128]}
             if isinstance(rel.get("target_akousma_id"), str) and rel["target_akousma_id"]:
                 item["target_logical_id"] = f"{_AKOUSMA_URN_PREFIX}{rel['target_akousma_id']}"
+            if isinstance(rel.get("target_genesis_id"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", rel["target_genesis_id"]):
+                item["target_genesis_id"] = rel["target_genesis_id"]
+            if isinstance(rel.get("target_layer_id"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", rel["target_layer_id"]):
+                item["target_layer_id"] = rel["target_layer_id"]
+            for rng_key in ("source_time_range_ms", "target_time_range_ms"):
+                rng = rel.get(rng_key)
+                if (
+                    isinstance(rng, list)
+                    and len(rng) == 2
+                    and all(type(x) in (int, float) and x >= 0 for x in rng)
+                    and float(rng[0]) <= float(rng[1])
+                ):
+                    item[rng_key] = [float(rng[0]), float(rng[1])]
             if isinstance(rel.get("note"), str) and rel["note"]:
                 item["note"] = rel["note"][:2048]
             mapped_rels.append(item)
@@ -1355,9 +1569,19 @@ def akousma_to_auditum(
             }
             for item in offloaded_records
         ]
+        all_feature_blobs = dict(feature_blobs)
+        if offload_features:
+            std_emb_refs, std_emb_blobs = _collect_standard_embeddings(original)
+            existing_shas = {r["sha256"] for r in feature_refs_for_obs}
+            for eref in std_emb_refs:
+                if eref["sha256"] not in existing_shas:
+                    feature_refs_for_obs.append(eref)
+                    existing_shas.add(eref["sha256"])
+            for esha, eblob in std_emb_blobs.items():
+                all_feature_blobs.setdefault(esha, eblob)
         features_to_attach = [
             (blob_bytes, blob_ext, blob_mime)
-            for blob_bytes, blob_ext, blob_mime in feature_blobs.values()
+            for blob_bytes, blob_ext, blob_mime in all_feature_blobs.values()
         ]
         attached_features = False
 
@@ -1375,6 +1599,10 @@ def akousma_to_auditum(
                     "time_basis": "unanchored",
                     "tiers": _extract_observation_tiers(record, item.get("report_namespace")),
                 }
+                if not private_account:
+                    _enrich_observation_metadata(
+                        obs_layer, original, item.get("report_namespace"), listening_id_to_layer
+                    )
                 if media_entries or media_files:
                     obs_layer["media_ref"] = "m0"
                 if isinstance(item.get("note"), str) and item["note"].strip():
@@ -1405,6 +1633,8 @@ def akousma_to_auditum(
                 "time_basis": "unanchored",
                 "tiers": _extract_observation_tiers(record, None),
             }
+            if not private_account:
+                _enrich_observation_metadata(obs_layer, original, None, listening_id_to_layer)
             if media_entries or media_files:
                 obs_layer["media_ref"] = "m0"
             if isinstance(record.get("summary"), str) and record["summary"].strip():
