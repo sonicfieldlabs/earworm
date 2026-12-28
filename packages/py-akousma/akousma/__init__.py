@@ -8,6 +8,7 @@ See earworm/docs/akousma_spec_v1.md and earworm/docs/akousmata-store.md.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -740,6 +741,172 @@ def default_store_path() -> Path:
         return base / "akousmata"
     base = Path(os.getenv("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
     return base / "akousmata"
+
+
+def _topo_sort_overlays(overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order overlays topologically by parent_overlay_ids, breaking ties by (created_at, overlay_id)."""
+    if len(overlays) <= 1:
+        return list(overlays)
+    by_id: dict[str, dict[str, Any]] = {}
+    for ov in overlays:
+        oid = ov.get("overlay_id")
+        if isinstance(oid, str) and oid:
+            by_id[oid] = ov
+    if len(by_id) != len(overlays):
+        return sorted(
+            overlays,
+            key=lambda ov: (str(ov.get("created_at") or ""), str(ov.get("overlay_id") or "")),
+        )
+    children: dict[str, list[str]] = {oid: [] for oid in by_id}
+    indegree: dict[str, int] = {oid: 0 for oid in by_id}
+    for oid, ov in by_id.items():
+        for pid in dict.fromkeys(ov.get("parent_overlay_ids") or []):
+            if pid in by_id and pid != oid:
+                children[pid].append(oid)
+                indegree[oid] += 1
+    ready: list[tuple[str, str]] = [
+        (str(by_id[oid].get("created_at") or ""), oid)
+        for oid, deg in indegree.items()
+        if deg == 0
+    ]
+    heapq.heapify(ready)
+    ordered: list[dict[str, Any]] = []
+    while ready:
+        _, oid = heapq.heappop(ready)
+        ordered.append(by_id[oid])
+        for cid in children[oid]:
+            indegree[cid] -= 1
+            if indegree[cid] == 0:
+                heapq.heappush(ready, (str(by_id[cid].get("created_at") or ""), cid))
+    if len(ordered) < len(overlays):
+        seen = {ov["overlay_id"] for ov in ordered}
+        ordered.extend(
+            sorted(
+                (ov for ov in overlays if ov["overlay_id"] not in seen),
+                key=lambda ov: (str(ov.get("created_at") or ""), ov["overlay_id"]),
+            )
+        )
+    return ordered
+
+
+def _fold_overlays(base: dict[str, Any], overlays: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fold append-only overlays over a deep copy of base in causal topological order."""
+    from copy import deepcopy
+
+    effective = deepcopy(base)
+    for overlay in _topo_sort_overlays(overlays):
+        kind = overlay["kind"]
+        payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
+        curation = payload.get("akousmata_curation")
+        if isinstance(curation, dict):
+            if "tags_set" in curation and isinstance(curation["tags_set"], list):
+                effective["tags"] = list(curation["tags_set"])
+            if "summary_set" in curation and isinstance(curation["summary_set"], str):
+                effective["summary"] = curation["summary_set"]
+            elif curation.get("summary_cleared") is True:
+                effective.pop("summary", None)
+            if isinstance(curation.get("annotations_patch"), dict):
+                effective.setdefault("annotations", {}).update(deepcopy(curation["annotations_patch"]))
+            if curation.get("location_cleared") is True:
+                effective.pop("location", None)
+            elif isinstance(curation.get("location_set"), dict):
+                effective["location"] = deepcopy(curation["location_set"])
+            edited_at = curation.get("edited_at")
+            if isinstance(edited_at, str) and edited_at:
+                app_ext = effective.setdefault("extensions", {}).setdefault("akousmata.app", {})
+                app_ext["edited_at"] = edited_at
+                app_ext["curation_edited_at"] = edited_at
+            rem = curation.get("relation_remove")
+            if isinstance(rem, dict):
+                rtype = rem.get("type")
+                rtgt = rem.get("target_akousma_id")
+                existing_rels = list((effective.get("lineage") or {}).get("relations") or [])
+                kept = [
+                    r
+                    for r in existing_rels
+                    if not (r.get("type") == rtype and r.get("target_akousma_id") == rtgt)
+                ]
+                if kept:
+                    effective.setdefault("lineage", {"parent_akousma_ids": []})["relations"] = kept
+                elif isinstance(effective.get("lineage"), dict):
+                    effective["lineage"].pop("relations", None)
+            continue
+
+        if kind == "summary_rename":
+            if "summary" in payload:
+                effective["summary"] = payload["summary"]
+            if isinstance(payload.get("tags"), list):
+                tags = list(effective.get("tags") or [])
+                for t in payload["tags"]:
+                    if t not in tags:
+                        tags.append(t)
+                effective["tags"] = tags
+        elif kind == "evaluation":
+            exts = effective.setdefault("extensions", {})
+            if isinstance(payload.get("namespace"), str) and "value" in payload:
+                exts[payload["namespace"]] = deepcopy(payload["value"])
+            elif isinstance(payload.get("namespace"), str) and "value" not in payload and len(payload) == 1:
+                continue
+            else:
+                eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
+                eval_block.update(deepcopy(payload))
+                exts["algophony.eval"] = eval_block
+        elif kind == "relation":
+            lineage = effective.setdefault("lineage", {"parent_akousma_ids": []})
+            existing_rels = list(lineage.get("relations") or [])
+            candidates: list[dict[str, Any]] = []
+            if isinstance(payload.get("relations"), list):
+                candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
+            elif isinstance(payload.get("relation"), dict):
+                candidates.append(payload["relation"])
+            elif "type" in payload and "target_akousma_id" in payload:
+                candidates.append(payload)
+            for rel in candidates:
+                if rel not in existing_rels:
+                    existing_rels.append(deepcopy(rel))
+            lineage["relations"] = existing_rels
+        elif kind == "annotation":
+            if isinstance(payload.get("key"), str) and "value" in payload:
+                effective.setdefault("annotations", {})[payload["key"]] = deepcopy(payload["value"])
+            elif isinstance(payload.get("key"), str) and "value" not in payload and len(payload) == 1:
+                continue
+            else:
+                for k, v in payload.items():
+                    if k == "tags" and isinstance(v, list):
+                        tags = list(effective.get("tags") or [])
+                        for t in v:
+                            if t not in tags:
+                                tags.append(t)
+                        effective["tags"] = tags
+                    elif k == "location_set" and isinstance(v, dict) and "lat" in v and "lon" in v:
+                        effective["location"] = deepcopy(v)
+                    else:
+                        effective.setdefault("annotations", {})[k] = deepcopy(v)
+        elif kind == "lineage_attestation":
+            exts = effective.setdefault("extensions", {})
+            att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
+            att_entry = deepcopy(payload)
+            att_entry.setdefault("overlay_id", overlay["overlay_id"])
+            att_entry.setdefault("supersedes_owner_record", False)
+            att_list.append(att_entry)
+            exts["lineage_attestations"] = att_list
+        elif kind == "relisten":
+            exts = effective.setdefault("extensions", {})
+            rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
+            rel_list.append({
+                "overlay_id": overlay["overlay_id"],
+                "created_at": overlay["created_at"],
+                "actor": overlay["actor"],
+                "payload": deepcopy(payload),
+            })
+            exts["relisten_overlays"] = rel_list
+            ns = payload.get("namespace")
+            entry = payload.get("entry")
+            if isinstance(ns, str) and isinstance(entry, dict):
+                listening = effective.setdefault("listening", {})
+                if ns not in listening:
+                    listening[ns] = deepcopy(entry)
+    return effective
 
 
 class AkousmataStore:
@@ -2162,87 +2329,14 @@ class AkousmataStore:
     def effective_record(self, akousma_id: str) -> dict[str, Any] | None:
         """Compute the non-destructive effective view by folding append-only overlays over get(akousma_id).
 
-        ``store.get(akousma_id)`` always returns the untouched original immutable record.
+        Overlays are folded in causal topological order (``parent_overlay_ids``, tie-breaking
+        on ``(created_at, overlay_id)``). ``store.get(akousma_id)`` always returns the untouched
+        original immutable record.
         """
-        from copy import deepcopy
-
         base = self.get(akousma_id)
         if base is None:
             return None
-        effective = deepcopy(base)
-        for overlay in self.list_overlays(akousma_id):
-            kind = overlay["kind"]
-            payload = overlay["payload"]
-            if kind == "summary_rename":
-                if "summary" in payload:
-                    effective["summary"] = payload["summary"]
-                if isinstance(payload.get("tags"), list):
-                    tags = list(effective.get("tags") or [])
-                    for t in payload["tags"]:
-                        if t not in tags:
-                            tags.append(t)
-                    effective["tags"] = tags
-            elif kind == "evaluation":
-                exts = effective.setdefault("extensions", {})
-                if isinstance(payload.get("namespace"), str) and "value" in payload:
-                    exts[payload["namespace"]] = deepcopy(payload["value"])
-                else:
-                    eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
-                    eval_block.update(deepcopy(payload))
-                    exts["algophony.eval"] = eval_block
-            elif kind == "relation":
-                lineage = effective.setdefault("lineage", {"parent_akousma_ids": []})
-                existing_rels = list(lineage.get("relations") or [])
-                candidates: list[dict[str, Any]] = []
-                if isinstance(payload.get("relations"), list):
-                    candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
-                elif isinstance(payload.get("relation"), dict):
-                    candidates.append(payload["relation"])
-                elif "type" in payload and "target_akousma_id" in payload:
-                    candidates.append(payload)
-                for rel in candidates:
-                    if rel not in existing_rels:
-                        existing_rels.append(deepcopy(rel))
-                lineage["relations"] = existing_rels
-            elif kind == "annotation":
-                ann = effective.setdefault("annotations", {})
-                if isinstance(payload.get("key"), str) and "value" in payload:
-                    ann[payload["key"]] = deepcopy(payload["value"])
-                else:
-                    for k, v in payload.items():
-                        if k == "tags" and isinstance(v, list):
-                            tags = list(effective.get("tags") or [])
-                            for t in v:
-                                if t not in tags:
-                                    tags.append(t)
-                            effective["tags"] = tags
-                        else:
-                            ann[k] = deepcopy(v)
-            elif kind == "lineage_attestation":
-                exts = effective.setdefault("extensions", {})
-                att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
-                att_entry = deepcopy(payload)
-                att_entry.setdefault("overlay_id", overlay["overlay_id"])
-                att_entry.setdefault("supersedes_owner_record", False)
-                att_list.append(att_entry)
-                exts["lineage_attestations"] = att_list
-            elif kind == "relisten":
-                exts = effective.setdefault("extensions", {})
-                rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
-                rel_list.append({
-                    "overlay_id": overlay["overlay_id"],
-                    "created_at": overlay["created_at"],
-                    "actor": overlay["actor"],
-                    "payload": deepcopy(payload),
-                })
-                exts["relisten_overlays"] = rel_list
-                ns = payload.get("namespace")
-                entry = payload.get("entry")
-                if isinstance(ns, str) and isinstance(entry, dict):
-                    listening = effective.setdefault("listening", {})
-                    if ns not in listening:
-                        listening[ns] = deepcopy(entry)
-        return effective
+        return _fold_overlays(base, self.list_overlays(akousma_id))
 
     # --- unified .auditum archive index (Tier 0 external + SFL profile) -----
     def _auditum_tombstone_registry(self) -> dict[str, dict[str, list[str]]]:
@@ -2486,7 +2580,7 @@ class AkousmataStore:
         base = self.get(akousma_id)
         if base is None:
             raise ValueError(f"akousma {akousma_id!r} not found in store")
-        overlays = self.list_overlays(akousma_id) if apply_overlays else []
+        overlays = _topo_sort_overlays(self.list_overlays(akousma_id)) if apply_overlays else []
         return akousma_to_auditum(
             base,
             store=self,

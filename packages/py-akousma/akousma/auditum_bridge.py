@@ -24,6 +24,7 @@ import re
 import shutil
 import tempfile
 from copy import deepcopy
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -48,6 +49,11 @@ _DISCLOSURE_PATH_RE = re.compile(r"^disclosures/sha256/([0-9a-f]{64})\.json$")
 _FEATURE_PATH_RE = re.compile(r"^features/sha256/([0-9a-f]{64})\.([a-z0-9]{1,16})$")
 _AKOUSMA_URN_PREFIX = "urn:sfl:akousma:"
 
+_LOCATION_FIELD_NAMES = frozenset({
+    "location",
+    "location_set",
+})
+
 _PRIVATE_FIELD_NAMES = frozenset({
     "_private_answers",
     "private_answers",
@@ -55,6 +61,8 @@ _PRIVATE_FIELD_NAMES = frozenset({
     "private_notes",
     "_private",
     "_private_notes",
+    "private_profile",
+    "human_profile",
 })
 
 _FEATURE_OFFLOAD_KEYS = frozenset({
@@ -183,11 +191,23 @@ def validate_auditum_akousma_profile(profile: Any) -> list[str]:
 
 
 def _normalize_rfc3339(ts: Any) -> str:
-    if isinstance(ts, str) and re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})",
-        ts,
-    ):
-        return ts
+    if isinstance(ts, str):
+        if re.fullmatch(
+            r"(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,9})?Z",
+            ts,
+        ):
+            return ts
+        if re.fullmatch(
+            r"(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]{1,6})?[+-][0-9]{2}:[0-9]{2}",
+            ts,
+        ):
+            try:
+                dt = datetime.fromisoformat(ts).astimezone(timezone.utc)
+                if dt.microsecond:
+                    return dt.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0").rstrip(".") + "Z"
+                return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except ValueError:
+                pass
     return "1970-01-01T00:00:00Z"
 
 
@@ -435,12 +455,105 @@ def _detect_media_absence_from_record(record: dict[str, Any], default_authority:
     return "not_retained", default_authority
 
 
+def _split_overlay_sensitive_fields(
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Recursively separate sensitive overlay location/private values from public layer JSON."""
+    location_entries: list[dict[str, Any]] = []
+    private_entries: list[dict[str, Any]] = []
+
+    def _walk(obj: Any, path: list[str]) -> Any:
+        if isinstance(obj, dict):
+            cleaned: dict[str, Any] = {}
+            extracted_value = False
+            for key_field in ("key", "namespace"):
+                key_name = obj.get(key_field)
+                if isinstance(key_name, str) and "value" in obj:
+                    if key_name in _LOCATION_FIELD_NAMES:
+                        location_entries.append({"path": [*path, "value"], "value": deepcopy(obj["value"])})
+                        extracted_value = True
+                        break
+                    if key_name in _PRIVATE_FIELD_NAMES:
+                        private_entries.append({"path": [*path, "value"], "value": deepcopy(obj["value"])})
+                        extracted_value = True
+                        break
+            for k, v in obj.items():
+                if extracted_value and k == "value":
+                    continue
+                if k in _LOCATION_FIELD_NAMES:
+                    location_entries.append({"path": [*path, k], "value": deepcopy(v)})
+                elif k in _PRIVATE_FIELD_NAMES:
+                    private_entries.append({"path": [*path, k], "value": deepcopy(v)})
+                else:
+                    cleaned[k] = _walk(v, [*path, k])
+            return cleaned
+        if isinstance(obj, list):
+            return [_walk(item, [*path, str(i)]) for i, item in enumerate(obj)]
+        return deepcopy(obj)
+
+    sanitized = _walk(payload, [])
+    return (sanitized if isinstance(sanitized, dict) else {}), location_entries, private_entries
+
+
+def _prepare_overlay_disclosures(
+    overlay: dict[str, Any],
+    *,
+    record_authority: str,
+    fallback_created_at: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract sensitive overlay payload fields into Merkle-isolated owner_local disclosures."""
+    raw_payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
+    sanitized_payload, location_entries, private_entries = _split_overlay_sensitive_fields(raw_payload)
+    overlay_created_at = _normalize_rfc3339(overlay.get("created_at") or fallback_created_at)
+    overlay_disclosures: list[dict[str, Any]] = []
+    overlay_bindings: list[dict[str, Any]] = []
+
+    def _add_overlay_disc(
+        category: str,
+        target_field: str,
+        entries_key: str,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        disc_obj: dict[str, Any] = {
+            "schema": "auditum.disclosure/1",
+            "audience": "owner_local",
+            "category": category,
+            "created_at": overlay_created_at,
+            "payload": {
+                "overlay_id": str(overlay["overlay_id"]),
+                entries_key: entries,
+            },
+            "redaction_hint": {
+                "absence_kind": "refused",
+                "subject": target_field,
+                "attributed_to": record_authority,
+            },
+        }
+        d_hex = hashlib.sha256(canonicalize_bytes(disc_obj)).hexdigest()
+        overlay_disclosures.append(disc_obj)
+        overlay_bindings.append({
+            "disclosure_id": f"sha256:{d_hex}",
+            "category": category,
+            "audience": "owner_local",
+            "target_field": target_field,
+        })
+
+    if location_entries:
+        _add_overlay_disc("location", "overlay.location", "location_entries", location_entries)
+    if private_entries:
+        _add_overlay_disc("private_note", "overlay.private_entries", "private_entries", private_entries)
+
+    return sanitized_payload, overlay_disclosures, overlay_bindings
+
+
 def _build_overlay_annotation_layer(
     overlay: dict[str, Any],
     *,
     genesis_id: str,
     parent_ids: list[str],
-) -> dict[str, Any]:
+    record_authority: str = "earworm",
+    prepared: tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     kind = overlay["kind"]
     annot_type_map = {
         "summary_rename": "curatorial",
@@ -450,6 +563,26 @@ def _build_overlay_annotation_layer(
         "lineage_attestation": "attestation",
         "relisten": "other",
     }
+    if prepared is None:
+        sanitized_payload, overlay_disclosures, overlay_bindings = _prepare_overlay_disclosures(
+            overlay,
+            record_authority=record_authority,
+            fallback_created_at=_normalize_rfc3339(overlay.get("created_at")),
+        )
+    else:
+        sanitized_payload, overlay_disclosures, overlay_bindings = prepared
+
+    ext_overlay: dict[str, Any] = {
+        "overlay_id": overlay["overlay_id"],
+        "overlay_kind": kind,
+        "target_akousma_id": overlay["target_akousma_id"],
+        "target_record_sha256": overlay["target_record_sha256"],
+        "parent_overlay_ids": list(overlay.get("parent_overlay_ids") or []),
+        "payload": sanitized_payload,
+    }
+    if overlay_bindings:
+        ext_overlay["disclosure_bindings"] = overlay_bindings
+
     layer: dict[str, Any] = {
         "schema": "auditum.layer/1",
         "kind": "annotation",
@@ -459,24 +592,17 @@ def _build_overlay_annotation_layer(
         "annotation_type": annot_type_map.get(kind, "other"),
         "actor": {"type": "human", "id": str(overlay.get("actor") or "operator")},
         "ext": {
-            AUDITUM_AKOUSMA_PROFILE_ID: {
-                "overlay_id": overlay["overlay_id"],
-                "overlay_kind": kind,
-                "target_akousma_id": overlay["target_akousma_id"],
-                "target_record_sha256": overlay["target_record_sha256"],
-                "payload": deepcopy(overlay["payload"]),
-            }
+            AUDITUM_AKOUSMA_PROFILE_ID: ext_overlay,
         },
     }
-    payload = overlay.get("payload") or {}
-    if kind == "summary_rename" and isinstance(payload.get("summary"), str):
-        layer["title"] = payload["summary"][:512]
+    if kind == "summary_rename" and isinstance(sanitized_payload.get("summary"), str):
+        layer["title"] = sanitized_payload["summary"][:512]
     if isinstance(overlay.get("reason"), str) and overlay["reason"].strip():
         layer["note"] = overlay["reason"].strip()[:8192]
     if kind == "relation":
-        rels = payload.get("relations") if isinstance(payload.get("relations"), list) else (
-            [payload["relation"]] if isinstance(payload.get("relation"), dict) else (
-                [payload] if isinstance(payload, dict) and "type" in payload else []
+        rels = sanitized_payload.get("relations") if isinstance(sanitized_payload.get("relations"), list) else (
+            [sanitized_payload["relation"]] if isinstance(sanitized_payload.get("relation"), dict) else (
+                [sanitized_payload] if isinstance(sanitized_payload, dict) and "type" in sanitized_payload else []
             )
         )
         mapped_rels = []
@@ -491,7 +617,7 @@ def _build_overlay_annotation_layer(
             mapped_rels.append(item)
         if mapped_rels:
             layer["relations"] = mapped_rels
-    return layer
+    return layer, overlay_disclosures
 
 
 def akousma_to_auditum(
@@ -661,7 +787,7 @@ def akousma_to_auditum(
                 "id": "m0",
                 "status": "ephemeral_local",
                 "absence_kind": "not_retained",
-                "attributed_to": gov_authority,
+                "attributed_to": record_authority,
             })
         elif effective_status == "embedded" and resolved_bytes is not None and target_projection != "absent":
             media_files.append(("m0", resolved_bytes, audio_ext, audio_mime))
@@ -691,14 +817,14 @@ def akousma_to_auditum(
                 "id": "m0",
                 "status": "withheld" if (effective_status == "withheld" or ak == "refused") else "absent",
                 "absence_kind": ak,
-                "attributed_to": gov_authority,
+                "attributed_to": record_authority,
             }
             if duration_ms is not None:
                 abs_entry["duration_ms"] = duration_ms
             media_entries.append(abs_entry)
-            media_absence = {"absence_kind": ak, "attributed_to": gov_authority}
+            media_absence = {"absence_kind": ak, "attributed_to": record_authority}
     else:
-        ak, attr = _detect_media_absence_from_record(record, gov_authority)
+        ak, attr = _detect_media_absence_from_record(record, record_authority)
         media_absence = {"absence_kind": ak, "attributed_to": attr}
         if record.get("record_kind") == "representation_record" or ak != "refused":
             media_entries.append({
@@ -771,20 +897,43 @@ def akousma_to_auditum(
     profiles = [AUDITUM_CORE_PROFILE_ID, AUDITUM_GOVERNANCE_PROFILE_ID, AUDITUM_AKOUSMA_PROFILE_ID]
     logical_ids = [f"{_AKOUSMA_URN_PREFIX}{record['akousma_id']}"]
 
-    # Determine whether disclosures must be stripped for target_projection
+    # Pre-sort overlays in causal topological order and isolate any sensitive overlay fields
+    from . import _topo_sort_overlays
+
+    ordered_overlays = _topo_sort_overlays(list(overlays)) if overlays else []
+    prepared_overlays = [
+        (
+            ov,
+            _prepare_overlay_disclosures(
+                ov,
+                record_authority=record_authority,
+                fallback_created_at=created_at,
+            ),
+        )
+        for ov in ordered_overlays
+    ]
+    all_planned_disclosures = [
+        *disclosures_to_write,
+        *(disc for _, (_, ov_discs, _) in prepared_overlays for disc in ov_discs),
+    ]
+
+    # Determine whether disclosures (genesis or overlay) must be stripped for target_projection
     effective_strip_audiences = set(strip_audiences or [])
     if target_projection in ("redacted", "absent") and not effective_strip_audiences:
         effective_strip_audiences.add("owner_local")
     should_strip_disclosures = bool(
-        disclosures_to_write
-        and (target_projection == "absent" or any(d["audience"] in effective_strip_audiences for d in disclosures_to_write))
+        all_planned_disclosures
+        and (
+            target_projection == "absent"
+            or any(d["audience"] in effective_strip_audiences for d in all_planned_disclosures)
+        )
     )
 
     # Initial projection while assembling the full DAG before any projection_receipt step
     initial_projection = (
         "thin"
         if target_projection == "thin"
-        else ("absent" if (target_projection == "absent" and not disclosures_to_write and not media_files) else "full")
+        else ("absent" if (target_projection == "absent" and not all_planned_disclosures and not media_files) else "full")
     )
 
     with tempfile.TemporaryDirectory(prefix="akousma-auditum-") as tmp_str:
@@ -1082,18 +1231,22 @@ def akousma_to_auditum(
                 include_markdown=include_markdown,
             )
 
-        # 9. Append any Rule 7 append-only overlays as annotation layers (keeping genesis untouched!)
-        for overlay in overlays or []:
-            ann_layer = _build_overlay_annotation_layer(
+        # 9. Append any append-only overlays as annotation layers (keeping genesis untouched and
+        #    sensitive overlay fields Merkle-isolated inside disclosures/sha256/<hex>.json)
+        for overlay, prepared in prepared_overlays:
+            ann_layer, overlay_disclosures = _build_overlay_annotation_layer(
                 overlay,
                 genesis_id=genesis_id,
                 parent_ids=sorted(manifest["head_ids"]),
+                record_authority=record_authority,
+                prepared=prepared,
             )
             _, manifest = auditum.append_layer(
                 work_dir,
                 ann_layer,
                 parent_ids=sorted(manifest["head_ids"]),
                 created_at=_normalize_rfc3339(overlay.get("created_at") or created_at),
+                disclosures=overlay_disclosures or None,
                 signing_private_key=signing_private_key,
                 signer_label=signer_label,
                 signature_purpose="attestation" if signing_private_key else None,
@@ -1214,11 +1367,79 @@ def _extract_layers_and_disclosures(
     return layers, disclosures
 
 
+def _extract_overlays_from_layers(
+    layers: dict[str, dict[str, Any]],
+    disclosures: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Extract and rehydrate org.sonicfieldlabs.akousma/1 overlay annotations in DAG order."""
+    from auditum.graph import topological
+
+    from . import OVERLAY_CONTRACT, _topo_sort_overlays
+
+    extracted: list[dict[str, Any]] = []
+    for lid in topological(layers):
+        layer = layers[lid]
+        if layer.get("kind") != "annotation":
+            continue
+        ext = layer.get("ext")
+        if not isinstance(ext, dict):
+            continue
+        ov_ext = ext.get(AUDITUM_AKOUSMA_PROFILE_ID)
+        if not isinstance(ov_ext, dict) or "overlay_id" not in ov_ext or "overlay_kind" not in ov_ext:
+            continue
+        payload = deepcopy(ov_ext.get("payload") if isinstance(ov_ext.get("payload"), dict) else {})
+        for binding in ov_ext.get("disclosure_bindings") or []:
+            if not isinstance(binding, dict):
+                continue
+            did = binding.get("disclosure_id")
+            disc = disclosures.get(did)
+            if disc is None:
+                continue
+            dpayload = disc.get("payload") or {}
+            if isinstance(dpayload.get("location_entries"), list):
+                _restore_private_entries(payload, dpayload["location_entries"])
+            if isinstance(dpayload.get("private_entries"), list):
+                _restore_private_entries(payload, dpayload["private_entries"])
+        actor_obj = layer.get("actor") if isinstance(layer.get("actor"), dict) else {}
+        ov_out: dict[str, Any] = {
+            "overlay_id": str(ov_ext["overlay_id"]),
+            "contract": OVERLAY_CONTRACT,
+            "target_akousma_id": str(ov_ext.get("target_akousma_id") or ""),
+            "target_record_sha256": str(ov_ext.get("target_record_sha256") or ""),
+            "parent_overlay_ids": list(ov_ext.get("parent_overlay_ids") or []),
+            "kind": str(ov_ext["overlay_kind"]),
+            "created_at": str(layer.get("created_at") or "1970-01-01T00:00:00Z"),
+            "actor": str(actor_obj.get("id") or "operator"),
+            "payload": payload,
+        }
+        if isinstance(layer.get("note"), str) and layer["note"]:
+            ov_out["reason"] = layer["note"]
+        extracted.append(ov_out)
+    return _topo_sort_overlays(extracted)
+
+
+def auditum_extract_overlays(
+    source: Path | str | bytes,
+    *,
+    verify_signatures: bool = False,
+    registry: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Verify an Auditum Record and return its akousma overlays, rehydrating any present disclosures."""
+    _report, container, _archive_sha = _open_container_any(
+        source,
+        verify_signatures=verify_signatures,
+        registry=registry,
+    )
+    layers, disclosures = _extract_layers_and_disclosures(container)
+    return _extract_overlays_from_layers(layers, disclosures)
+
+
 def auditum_to_akousma(
     source: Path | str | bytes,
     *,
     verify_signatures: bool = False,
     verify_legacy_digest: bool = False,
+    apply_overlays: bool = False,
     registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify an Auditum Record and reconstruct its canonical akousma dict losslessly.
@@ -1341,6 +1562,13 @@ def auditum_to_akousma(
                     f"Legacy digest mismatch after reconstruction: {recomputed} != {profile['legacy_source_sha256']}"
                 )
 
+    if apply_overlays:
+        from . import _fold_overlays
+
+        overlays = _extract_overlays_from_layers(layers, disclosures)
+        if overlays:
+            record = _fold_overlays(record, overlays)
+
     return record
 
 
@@ -1456,6 +1684,7 @@ __all__ = [
     "load_auditum_akousma_profile_schema",
     "validate_auditum_akousma_profile",
     "akousma_to_auditum",
+    "auditum_extract_overlays",
     "auditum_to_akousma",
     "auditum_summary_for_index",
 ]

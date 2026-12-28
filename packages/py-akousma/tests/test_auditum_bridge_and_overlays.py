@@ -8,6 +8,7 @@ import json
 import math
 import struct
 import wave
+import zipfile
 from copy import deepcopy
 from pathlib import Path
 
@@ -17,6 +18,7 @@ import pytest
 from akousma.auditum_bridge import (
     AUDITUM_AKOUSMA_PROFILE_ID,
     akousma_to_auditum,
+    auditum_extract_overlays,
     auditum_summary_for_index,
     auditum_to_akousma,
     canonical_legacy_sha256,
@@ -427,3 +429,252 @@ def test_rule7_append_only_overlays_never_mutate_stored_record_sha256(tmp_path: 
         assert store.list_overlays(rid) == []
         with pytest.raises(ValueError, match="forgetting receipt"):
             store.append_overlay(rid, kind="summary_rename", payload={"summary": "nope"})
+
+
+def test_sensitive_overlay_fields_merkle_isolated_and_stripped_on_redacted_and_absent(tmp_path: Path) -> None:
+    sentinels = (
+        "PATCHED-GPS-SENTINEL",
+        "6.25",
+        "-75.59",
+        "PRIVATE-SENTINEL",
+        "HIDDEN-PROFILE",
+        "HIDDEN-HUMAN",
+    )
+    with AkousmataStore(tmp_path / "store") as store:
+        # Base record with no audio.uri, no location, and no private answers so the ONLY
+        # disclosures in the archive originate from the overlays!
+        base = akousma.new_akousma(
+            audio={"asset_id": "asset_overlay_privacy"},
+            originating_app="akousmata",
+            summary="Base summary without location or private notes",
+            tags=["field"],
+        )
+        rid = store.put(base)
+
+        ov_direct = store.append_overlay(
+            rid,
+            kind="annotation",
+            payload={
+                "location_set": {"lat": 6.25, "lon": -75.59, "label": "PATCHED-GPS-SENTINEL"},
+                "_private_answers": {"secret": "PRIVATE-SENTINEL"},
+                "public_flag": "kept-direct",
+            },
+            actor="curator-1",
+            created_at="2026-12-28T02:00:00Z",
+        )
+        ov_curation = store.append_overlay(
+            rid,
+            kind="annotation",
+            payload={
+                "akousmata_curation": {
+                    "summary_set": "Curated display summary",
+                    "location_set": {"lat": 6.25, "lon": -75.59, "label": "PATCHED-GPS-SENTINEL"},
+                    "annotations_patch": {
+                        "_private_answers": {"secret": "PRIVATE-SENTINEL"},
+                        "private_profile": {"name": "HIDDEN-PROFILE"},
+                        "public_note": "visible-note",
+                    },
+                }
+            },
+            actor="curator-1",
+            created_at="2026-12-28T02:01:00Z",
+        )
+        ov_kv = store.append_overlay(
+            rid,
+            kind="annotation",
+            payload={
+                "key": "human_profile",
+                "value": {"handle": "HIDDEN-HUMAN"},
+            },
+            actor="curator-1",
+            created_at="2026-12-28T02:02:00Z",
+        )
+
+        full_path = tmp_path / "overlay-full.auditum"
+        red_path = tmp_path / "overlay-redacted.auditum"
+        abs_path = tmp_path / "overlay-absent.auditum"
+
+        store.export_record_as_auditum(rid, output_path=full_path, target_projection="full")
+        store.export_record_as_auditum(
+            rid,
+            output_path=red_path,
+            target_projection="redacted",
+            authority="stewardship-board",
+        )
+        store.export_record_as_auditum(
+            rid,
+            output_path=abs_path,
+            target_projection="absent",
+            authority="stewardship-board",
+        )
+
+        assert auditum.verify(full_path).ok
+        assert auditum.verify(red_path).ok
+        assert auditum.verify(abs_path).ok
+
+        # 1. FULL export: sensitive overlay values exist ONLY under disclosures/, NEVER in layers/ or AUDITUM.md
+        full_cont = auditum.load_container(full_path)
+        disc_texts: list[str] = []
+        disc_objs: list[dict] = []
+        for rel, raw in full_cont.payloads.items():
+            text = raw.decode("utf-8", errors="ignore")
+            if rel.startswith("disclosures/"):
+                disc_texts.append(text)
+                disc_objs.append(json.loads(text))
+            else:
+                for token in sentinels:
+                    assert token not in text, f"Sensitive overlay token {token!r} leaked into {rel}"
+
+        assert len(disc_objs) == 5  # ov_direct(2) + ov_curation(2) + ov_kv(1)
+        assert all(d["audience"] == "owner_local" for d in disc_objs)
+        assert {d["category"] for d in disc_objs} == {"location", "private_note"}
+        joined_discs = "\n".join(disc_texts)
+        for token in sentinels:
+            assert token in joined_discs, f"Expected {token!r} in disclosures/"
+
+        # Full rehydration recovers base record losslessly AND overlay payloads cleanly
+        assert auditum_to_akousma(full_path, verify_legacy_digest=True) == base
+        rehydrated_overlays = auditum_extract_overlays(full_path)
+        assert [ov["overlay_id"] for ov in rehydrated_overlays] == [
+            ov_direct["overlay_id"],
+            ov_curation["overlay_id"],
+            ov_kv["overlay_id"],
+        ]
+        assert rehydrated_overlays[0]["payload"] == ov_direct["payload"]
+        assert rehydrated_overlays[1]["payload"] == ov_curation["payload"]
+        assert rehydrated_overlays[2]["payload"] == ov_kv["payload"]
+
+        full_effective = auditum_to_akousma(full_path, verify_legacy_digest=True, apply_overlays=True)
+        assert full_effective["summary"] == "Curated display summary"
+        assert full_effective["location"]["label"] == "PATCHED-GPS-SENTINEL"
+        assert full_effective["location"]["lat"] == 6.25
+        assert full_effective["annotations"]["_private_answers"]["secret"] == "PRIVATE-SENTINEL"
+        assert full_effective["annotations"]["human_profile"]["handle"] == "HIDDEN-HUMAN"
+
+        # 2. REDACTED export: zero occurrences of sensitive tokens anywhere, ancestor layer hashes intact
+        diff = auditum.diff_records(full_path, red_path)
+        assert diff["same_genesis"] is True
+        assert diff["layers_only_in_a"] == []
+        assert len(diff["layers_only_in_b"]) == 1  # projection_receipt
+        assert len(diff["disclosures_removed_in_b"]) == 5
+
+        red_cont = auditum.load_container(red_path)
+        assert not any(p.startswith("disclosures/") for p in red_cont.payloads)
+        for rel, raw in red_cont.payloads.items():
+            text = raw.decode("utf-8", errors="ignore")
+            for token in sentinels:
+                assert token not in text, f"Sensitive overlay token {token!r} leaked into redacted {rel}"
+        with zipfile.ZipFile(red_path, "r") as zf:
+            for name in zf.namelist():
+                entry_text = zf.read(name).decode("utf-8", errors="ignore")
+                for token in sentinels:
+                    assert token not in entry_text, f"Sensitive overlay token {token!r} leaked into redacted ZIP {name}"
+        raw_red_bytes = red_path.read_bytes()
+        for token in sentinels:
+            assert token.encode("utf-8") not in raw_red_bytes
+        raw_red_manifest = json.dumps(red_cont.manifest)
+        for token in sentinels:
+            assert token not in raw_red_manifest
+
+        red_effective = auditum_to_akousma(red_path, apply_overlays=True)
+        assert red_effective["summary"] == "Curated display summary"
+        assert red_effective["annotations"]["public_note"] == "visible-note"
+        assert "location" not in red_effective
+        assert "_private_answers" not in red_effective.get("annotations", {})
+        assert "private_profile" not in red_effective.get("annotations", {})
+        assert "human_profile" not in red_effective.get("annotations", {})
+        assert "key" not in red_effective.get("annotations", {})
+
+        # 3. ABSENT export: zero disclosures, zero occurrences of sensitive tokens anywhere
+        abs_cont = auditum.load_container(abs_path)
+        assert abs_cont.manifest["projection"] == "absent"
+        assert not any(p.startswith("disclosures/") for p in abs_cont.payloads)
+        for rel, raw in abs_cont.payloads.items():
+            text = raw.decode("utf-8", errors="ignore")
+            for token in sentinels:
+                assert token not in text, f"Sensitive overlay token {token!r} leaked into absent {rel}"
+        with zipfile.ZipFile(abs_path, "r") as zf:
+            for name in zf.namelist():
+                entry_text = zf.read(name).decode("utf-8", errors="ignore")
+                for token in sentinels:
+                    assert token not in entry_text, f"Sensitive overlay token {token!r} leaked into absent ZIP {name}"
+        raw_abs_bytes = abs_path.read_bytes()
+        for token in sentinels:
+            assert token.encode("utf-8") not in raw_abs_bytes
+
+        # 4. Audio-less listening-only record with sensitive overlay exported directly to absent
+        listening_only = _load_earworm_fixture("tests/fixtures/human-listening-only.akousma.json")
+        lo_id = store.put(listening_only)
+        store.append_overlay(
+            lo_id,
+            kind="annotation",
+            payload={
+                "location_set": {"lat": 6.25, "lon": -75.59, "label": "PATCHED-GPS-SENTINEL"},
+                "_private_answers": {"secret": "PRIVATE-SENTINEL"},
+            },
+            actor="curator-1",
+            created_at="2026-12-28T02:05:00Z",
+        )
+        lo_abs = tmp_path / "listening-only-absent.auditum"
+        store.export_record_as_auditum(
+            lo_id,
+            output_path=lo_abs,
+            target_projection="absent",
+            authority="stewardship-board",
+        )
+        assert auditum.verify(lo_abs).ok
+        lo_cont = auditum.load_container(lo_abs)
+        assert lo_cont.manifest["projection"] == "absent"
+        assert not any(p.startswith("disclosures/") for p in lo_cont.payloads)
+        for rel, raw in lo_cont.payloads.items():
+            text = raw.decode("utf-8", errors="ignore")
+            for token in sentinels:
+                assert token not in text, f"Sensitive overlay token {token!r} leaked into listening-only absent {rel}"
+
+
+def test_effective_record_topological_causal_ordering_same_second(tmp_path: Path) -> None:
+    same_ts = "2026-12-28T06:00:00Z"
+    with AkousmataStore(tmp_path / "store") as store:
+        # Exercise enough candidate child suffixes to guarantee at least one pair where
+        # child.overlay_id < parent.overlay_id lexically despite identical created_at!
+        saw_reverse_lexical = False
+        saw_forward_lexical = False
+        for idx in range(16):
+            rec = akousma.new_akousma(
+                audio={"asset_id": f"asset_causal_{idx}"},
+                originating_app="akousmata",
+                summary=f"Original {idx}",
+            )
+            rid = store.put(rec)
+            parent = store.append_overlay(
+                rid,
+                kind="summary_rename",
+                payload={"summary": f"Parent summary {idx}"},
+                actor="curator-1",
+                created_at=same_ts,
+            )
+            child = store.append_overlay(
+                rid,
+                kind="summary_rename",
+                payload={"summary": f"Child wins {idx}"},
+                actor="curator-1",
+                parent_overlay_ids=[parent["overlay_id"]],
+                created_at=same_ts,
+            )
+            if child["overlay_id"] < parent["overlay_id"]:
+                saw_reverse_lexical = True
+            else:
+                saw_forward_lexical = True
+
+            eff = store.effective_record(rid)
+            assert eff is not None
+            assert eff["summary"] == f"Child wins {idx}"
+
+            exported_path = tmp_path / f"causal_{idx}.auditum"
+            store.export_record_as_auditum(rid, output_path=exported_path)
+            assert auditum.verify(exported_path).ok
+            ovs = auditum_extract_overlays(exported_path)
+            assert [o["overlay_id"] for o in ovs] == [parent["overlay_id"], child["overlay_id"]]
+            assert auditum_to_akousma(exported_path, apply_overlays=True)["summary"] == f"Child wins {idx}"
+
+        assert saw_reverse_lexical and saw_forward_lexical
