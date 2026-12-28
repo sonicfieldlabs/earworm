@@ -101,6 +101,10 @@ class ArchiveStore:
            OR EXISTS (SELECT 1 FROM json_each(auditum_records.logical_ids_json) AS j
                       WHERE j.value='urn:sfl:akousma:' || f.akousma_id))"""
 
+    def _has_materialization_keys(self):
+        return {row["name"] for row in self.conn.execute("PRAGMA table_info(auditum_materialized)")
+                if row["pk"]} == {"akousma_id", "genesis_id"}
+
     def _init_archive_tables(self):
         sql = self.conn.execute
         sql("""CREATE TABLE IF NOT EXISTS auditum_cuts (
@@ -121,8 +125,6 @@ class ArchiveStore:
                UNION SELECT genesis_id, substr(j.value, length('urn:sfl:akousma:')+1)
                FROM auditum_records, json_each(logical_ids_json) j
                WHERE j.value GLOB 'urn:sfl:akousma:*'""")
-        sql("""CREATE TABLE IF NOT EXISTS auditum_materialized (
-            akousma_id TEXT PRIMARY KEY, genesis_id TEXT NOT NULL, digest TEXT NOT NULL)""")
         sql("""CREATE TABLE IF NOT EXISTS overlay_target_history (
             akousma_id TEXT, target_sha256 TEXT, fields_json TEXT NOT NULL,
             PRIMARY KEY(akousma_id, target_sha256))""")
@@ -143,6 +145,49 @@ class ArchiveStore:
             sql(f"""CREATE TRIGGER IF NOT EXISTS change_{event} AFTER {op} ON {table}
                     BEGIN INSERT INTO store_changes(event,akousma_id,genesis_id)
                     VALUES ('{event}',{rid},{gid}); END""")
+
+        if not self._has_materialization_keys():
+            self._migrate_materialized_media()
+        self._backfill_overlay_targets()
+
+    def _migrate_materialized_media(self):
+        """Rebuild the derived index under the schema migration's writer lock.
+
+        Older hosts did not identify the origin of a restored object. If
+        several SFL encounters match both the record and its local object,
+        require their scopes together. Preserve any explicit source already
+        recorded by a later host instead of inferring a new one.
+        """
+        sql = self.conn.execute
+        sql("""CREATE TABLE auditum_materialized_next (
+            akousma_id TEXT NOT NULL, genesis_id TEXT NOT NULL, digest TEXT NOT NULL,
+            PRIMARY KEY(akousma_id, genesis_id))""")
+        if sql("PRAGMA table_info(auditum_materialized)").fetchone():
+            sql("""INSERT INTO auditum_materialized_next
+                   SELECT akousma_id,genesis_id,digest FROM auditum_materialized""")
+            sql("DROP TABLE auditum_materialized")
+        sql("""INSERT OR IGNORE INTO auditum_materialized_next
+               SELECT a.akousma_id,r.genesis_id,json_extract(m.value,'$.sha256')
+               FROM auditum_records r JOIN akousmata a ON a.akousma_id=r.akousma_id
+               JOIN json_each(r.summary_json,'$.media') m
+               WHERE r.is_sfl_akousma=1 AND json_extract(m.value,'$.status')='embedded'
+                 AND json_extract(a.record,'$.audio.uri') GLOB
+                     'akousmata://objects/' || json_extract(m.value,'$.sha256') || '.*'
+                 AND NOT EXISTS (SELECT 1 FROM auditum_materialized_next s WHERE s.akousma_id=a.akousma_id)""")
+        sql("ALTER TABLE auditum_materialized_next RENAME TO auditum_materialized")
+
+    def _backfill_overlay_targets(self):
+        for row in self.conn.execute("""SELECT a.record, json_group_array(DISTINCT o.target_record_sha256)
+                                      FROM record_overlays o JOIN akousmata a ON o.target_akousma_id=a.akousma_id
+                                      WHERE NOT EXISTS (SELECT 1 FROM overlay_target_history h
+                                         WHERE h.akousma_id=a.akousma_id AND h.target_sha256=o.target_record_sha256)
+                                      GROUP BY a.akousma_id"""):
+            record = json.loads(row[0])
+            missing = set(json.loads(row[1])) - {
+                bridge.canonical_legacy_sha256(record), bridge._historical_sha256(record),
+            }
+            if missing:
+                self._recover_overlay_targets(record, missing)
 
     def change_sequence(self):
         return self.conn.execute("SELECT coalesce(max(sequence),0) FROM store_changes").fetchone()[0]
@@ -263,20 +308,28 @@ class ArchiveStore:
         digest = digest.removeprefix("sha256:")
         if self.forgotten(akousma_id) or self.media_revoked(akousma_id, digest, audience=audience):
             return False
-        binding = self.conn.execute(
+        bindings = self.conn.execute(
             "SELECT genesis_id,digest FROM auditum_materialized WHERE akousma_id=?", (akousma_id,)
-        ).fetchone()
-        if binding is None:
-            return True  # Original local capture, subject to the host's own retention rules.
-        if binding[1] != digest:
-            return False
-        try:
-            summary, _, _, layers, _ = self.verified_auditum(binding[0])
-        except (KeyError, ValueError):
-            return False
-        if not any(m.get("sha256") == digest and m["status"] == "embedded" for m in summary["media"]):
-            return False
-        return bool(self.media_authorization(summary, layers, digest, audience=audience)[0])
+        ).fetchall()
+        for gid, bound_digest in bindings:
+            if bound_digest != digest:
+                return False
+            try:
+                summary, _, container, layers, _ = self.verified_auditum(gid)
+            except (KeyError, ValueError, OSError):
+                return False
+            profile = layers[gid].get("ext", {}).get(bridge.AUDITUM_AKOUSMA_PROFILE_ID) or {}
+            if not isinstance(profile, dict) or profile.get("akousma_id") != akousma_id:
+                return False
+            meta = profile.get("audio_meta")
+            if not isinstance(meta, dict) or not any(
+                m["id"] == meta.get("media_ref_id") and m.get("sha256") == digest and m["status"] == "embedded"
+                for m in container.manifest["media"]
+            ):
+                return False
+            if not self.media_authorization(summary, layers, digest, audience=audience)[0]:
+                return False
+        return True
 
     def approve_auditum_media(self, archive_sha256, *, audience, receipt_ids=(), local_snapshot=False):
         """Host-only approval of exact bytes. Never derive approvals from imported declarations."""
@@ -367,7 +420,69 @@ class ArchiveStore:
                 fields = json.loads(encoded)
                 bridge._verify_target(record, digest, fields)
                 history[digest] = fields
+        missing = targets - current - history.keys()
+        if missing:
+            history.update(self._recover_overlay_targets(record, missing))
         return history
+
+    @staticmethod
+    def _verified_target_history(rec, genesis, profile, disclosures):
+        target_history = {}
+        for binding in profile.get("disclosure_bindings", []):
+            if binding["target_field"] != "overlay.target_history":
+                continue
+            did = binding["disclosure_id"]
+            disc = disclosures.get(did)
+            if disc is None:
+                continue
+            if did not in genesis.get("disclosures", []) or disc["audience"] != "owner_local":
+                raise ValueError("Invalid overlay target disclosure")
+            targets = disc["payload"].get("overlay_targets")
+            if not isinstance(targets, dict):
+                raise ValueError("Invalid overlay target history")
+            for digest, fields in targets.items():
+                bridge._verify_target(rec, digest, fields)
+                target_history[digest] = fields
+        return target_history
+
+    def _recover_overlay_targets(self, record, missing):
+        """Recover only proofs that reconstruct the exact pinned base.
+
+        Source locators are inert fields in an owner disclosure. Neither a
+        bare legacy digest nor an archive sharing just the ID is sufficient.
+        """
+        rid = record["akousma_id"]
+        recovered = {}
+        for (gid,) in self.conn.execute(
+            "SELECT genesis_id FROM auditum_records WHERE akousma_id=? AND is_sfl_akousma=1", (rid,)
+        ).fetchall():
+            try:
+                _, _, container, layers, disclosures = self.verified_auditum(gid)
+                source = bridge._decode_akousma(container, verify_legacy_digest=True)
+                if source["akousma_id"] != rid:
+                    continue
+                profile = layers[gid]["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+                candidates = self._verified_target_history(source, layers[gid], profile, disclosures)
+                for pin in (bridge.canonical_legacy_sha256(source), bridge._historical_sha256(source)):
+                    candidates[pin] = bridge._target_fields(source)
+            except (KeyError, ValueError, TypeError, OSError):
+                # A missing or redacted snapshot cannot attest the old base.
+                continue
+            for pin in missing & candidates.keys():
+                try:
+                    bridge._verify_target(record, pin, candidates[pin])
+                except ValueError:
+                    continue
+                recovered[pin] = candidates[pin]
+            if missing <= recovered.keys():
+                break
+        if recovered:
+            with self.write_transaction():
+                if self.get(rid) != record:
+                    raise ValueError("Overlay base changed during recovery")
+                for pin, fields in recovered.items():
+                    self._remember_target(rid, pin, fields)
+        return recovered
 
     def _admit_base(self, summary, container, layers, disclosures, raw, media_policy, audience):
         from . import OVERLAY_KINDS
@@ -388,19 +503,7 @@ class ArchiveStore:
             pins.update(d["digest"] for d in layers[gid]["legacy_digests"]
                         if d["canonicalization"] == bridge.HISTORICAL_CANONICALIZATION)
         source_fields = bridge._target_fields(rec)
-        target_history = {}
-        for binding in profile.get("disclosure_bindings", []):
-            if binding["target_field"] != "overlay.target_history":
-                continue
-            did = binding["disclosure_id"]
-            disc = disclosures.get(did)
-            if disc is None:
-                continue
-            if did not in layers[gid].get("disclosures", []) or disc["audience"] != "owner_local":
-                raise ValueError("Invalid overlay target disclosure")
-            for digest, fields in disc["payload"]["overlay_targets"].items():
-                bridge._verify_target(rec, digest, fields)
-                target_history[digest] = fields
+        target_history = self._verified_target_history(rec, layers[gid], profile, disclosures)
         audio = rec.get("audio")
         pending = None
         if isinstance(audio, dict):
@@ -504,14 +607,12 @@ class ArchiveStore:
                         or set(old["logical_ids"]) - set(summary["logical_ids"])):
                     raise ValueError("Stale Auditum snapshot loses previous history")
                 self.conn.defer_cleanup(self._archive_path(old["archive_sha256"]), "archive")
-            # A verified withdrawal for a previously indexed object updates
-            # policy even when its canonical account cannot be materialized.
-            # An approval for another audience must not turn a new withdrawal
-            # into a canonical import. A subsequent authorized restore of an
-            # already indexed successor can materialize its designated media.
-            known_media = {m.get("sha256") for m in old["media"]} if old else set()
+            # A host may approve a grant when authoring it, without indexing
+            # the archive. The verified withdrawal itself can be the first
+            # snapshot we see. Admit policy without replaying the base record
+            # or attaching media. A later approved successor may restore it.
             revocation_update = any(
-                r.get("revoked") and r["media_sha256"] in known_media and r["genesis_id"] == gid
+                r.get("revoked") and r["genesis_id"] == gid
                 and (new_policy or not self.media_authorization(
                     summary, layers, r["media_sha256"], audience=audience,
                 )[0])

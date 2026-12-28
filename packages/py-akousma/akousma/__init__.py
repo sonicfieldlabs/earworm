@@ -960,7 +960,7 @@ class AkousmataStore(ArchiveStore):
             row[0]
             for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if not self._REQUIRED_TABLES.issubset(tables):
+        if not self._REQUIRED_TABLES.issubset(tables) or not self._has_materialization_keys():
             return False
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)").fetchall()}
         return self._REQUIRED_COLUMNS.issubset(columns)

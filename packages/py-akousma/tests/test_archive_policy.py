@@ -438,3 +438,177 @@ def test_changed_since_integer_cursor_includes_historical_edits(tmp_path):
         assert edited["summary"] == "updated"
         assert not store.changed_since(store.change_sequence())
         assert not store.changed_since(recent["created_at"])
+
+
+def test_verified_withdrawal_precedes_first_index_and_canonical_admission(tmp_path):
+    bundle = tmp_path / "bundle"
+    original = tmp_path / "original.auditum"
+    data = b"research"
+    digest = hashlib.sha256(data).hexdigest()
+    with AkousmataStore(tmp_path / "host") as host:
+        item = base(uri=host.put_audio(data), content_hash="sha256:" + digest)
+        item["created_at"] = "2020-01-01T00:00:00Z"
+        rid = host.put(item)
+        host.export_record_as_auditum(rid, bundle, media_release_audience="research",
+                                      media_release_authority="steward")
+        auditum.pack(bundle, original)
+        grant = bridge.auditum_summary_for_index(original)
+        gid = grant["genesis_id"]
+        host.approve_auditum_media(grant["archive_sha256"], audience="research", receipt_ids=grant["head_ids"])
+        assert host.get_auditum(gid) is None
+        release_successor(bundle, grant, revoked=True, at="2020-01-02T00:00:00Z")
+        result = host.put_auditum(bundle, import_akousma=True, audience="research")
+        assert result["canonical_admission"] == "revocation_only"
+        assert host.get(rid) == item
+    with AkousmataStore(tmp_path / "host") as reopened:
+        assert reopened.media_revoked(rid, digest, audience="research")
+        with pytest.raises(ValueError, match="Stale"):
+            reopened.put_auditum(original)
+        assert reopened.get_auditum(gid)["archive_sha256"] == result["archive_sha256"]
+        with pytest.raises(ValueError, match="revoked"):
+            reopened.export_record_as_auditum(rid, media_release_audience="research")
+
+
+@pytest.mark.parametrize("fixture", ["oida-covenant-listen", "oida-remote-walk"])
+def test_vectors_in_open_record_fields_are_never_inline(tmp_path, fixture):
+    record = json.loads((ROOT / "tests/fixtures" / (fixture + ".akousma.json")).read_text())
+    record["similarityVector"] = [0.912371, 0.312372]
+    record["capture"] = {"direction": "live", "seconds": 30, "analysis": {"unknown": [0.912373, 0.312374]}}
+    record["unrecognized"] = [{"metadata": "keep"}, [0.912375, 0.312376]]
+    record.setdefault("extensions", {})["analysis"] = {"items": [[0.912377], [0.312378]]}
+    record.setdefault("annotations", {})["weights"] = [0.912379, 0.312380]
+    with AkousmataStore(tmp_path / "store") as store:
+        rid = store.put(record)
+        store.append_overlay(rid, kind="annotation", payload={"data": ["custom", [0.912381, 0.312382]]})
+        for projection in ("redacted", "absent", "thin"):
+            out = tmp_path / (projection + ".auditum")
+            store.export_record_as_auditum(rid, out, target_projection=projection, offload_features=False,
+                                            external_resolvers=["cas:" + record["audio"]["content_hash"]])
+            container = auditum.load_container(out)
+            assert not any(k.startswith(("features/", "disclosures/")) for k in container.payloads)
+            contents = b"".join(container.payloads.values())
+            assert b"0.9123" not in contents and b"0.3123" not in contents
+            layers, _ = bridge._extract_layers_and_disclosures(container)
+            profile = layers[container.manifest["genesis_id"]]["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+            assert profile["capture"]["seconds"] == 30
+            assert profile["extra_top_level"]["unrecognized"][0]["metadata"] == "keep"
+            assert profile["extra_top_level"]["similarityVector"]["$auditum_feature_ref"]
+        full = store.export_record_as_auditum(rid)
+        assert bridge.auditum_to_akousma(full, verify_legacy_digest=True) == record
+        assert bridge.auditum_extract_overlays(full) == store.list_overlays(rid)
+        digest = hashlib.sha256(b"[0.912371,0.312372]").hexdigest()
+        approved = tmp_path / "approved.auditum"
+        store.export_record_as_auditum(rid, approved, target_projection="redacted",
+                                       approved_features=[digest])
+        container = auditum.load_container(approved)
+        assert [p for p in container.payloads if p.startswith("features/")] == [f"features/sha256/{digest}.json"]
+        assert all(b"0.9123" not in v for k, v in container.payloads.items() if not k.startswith("features/"))
+
+
+def legacy_layout(store, *, empty_tables):
+    """Keep the pre-binding archive, grant, change, receipt and canonical tables intact."""
+    db = store.conn
+    db.execute("DROP TABLE auditum_materialized")
+    if empty_tables:
+        # An intermediate release created these tables without migrating existing rows.
+        db.execute("""CREATE TABLE auditum_materialized (
+            akousma_id TEXT PRIMARY KEY, genesis_id TEXT NOT NULL, digest TEXT NOT NULL)""")
+        db.execute("DELETE FROM overlay_target_history")
+    else:
+        db.execute("DROP TABLE auditum_identities")
+        db.execute("DROP TABLE overlay_target_history")
+    db.commit()
+
+
+@pytest.mark.parametrize("empty_tables", [False, True])
+def test_upgrade_binds_previously_materialized_scoped_audio(tmp_path, empty_tables):
+    data = b"scoped recording"
+    digest = hashlib.sha256(data).hexdigest()
+    root = tmp_path / "legacy"
+    with AkousmataStore(tmp_path / "source") as source, AkousmataStore(root) as host:
+        record = base(uri=source.put_audio(data), content_hash="sha256:" + digest)
+        rid = source.put(record)
+        archive = source.export_record_as_auditum(rid, media_release_audience="research",
+                                                  media_release_authority="steward")
+        summary = bridge.auditum_summary_for_index(archive)
+        host.approve_auditum_media(summary["archive_sha256"], audience="research", receipt_ids=summary["head_ids"])
+        host.put_auditum(archive, import_akousma=True, audience="research")
+        other = host.put(base(uri=host.put_audio(data), content_hash=digest))
+        before = host.record_sha256(rid), host.change_sequence()
+        legacy_layout(host, empty_tables=empty_tables)
+    for _ in range(2):
+        with AkousmataStore(root) as upgraded:
+            bindings = upgraded.conn.execute("SELECT * FROM auditum_materialized").fetchall()
+            assert [tuple(row) for row in bindings] == [(rid, summary["genesis_id"], digest)]
+            assert upgraded.canonical_media_allowed(other, digest)
+            assert not upgraded.canonical_media_allowed(rid, digest)
+            assert not upgraded.canonical_media_allowed(rid, digest, audience="public")
+            assert upgraded.canonical_media_allowed(rid, digest, audience="research")
+            with pytest.raises(ValueError, match="host-approved"):
+                upgraded.export_record_as_auditum(rid, media_release_audience="public")
+            assert (upgraded.record_sha256(rid), upgraded.change_sequence()) == before
+
+
+@pytest.mark.parametrize("empty_tables", [False, True])
+def test_upgrade_recovers_quarantined_overlay_proof(tmp_path, empty_tables):
+    root = tmp_path / "legacy"
+    with AkousmataStore(tmp_path / "source") as source, AkousmataStore(root) as legacy:
+        item = base(uri="file:///quarantined-capture.wav")
+        rid = source.put(item)
+        overlay = source.append_overlay(rid, kind="summary_rename", payload={"summary": "retained title"})
+        original = source.export_record_as_auditum(rid)
+        summary = legacy.put_auditum(original, import_akousma=True)
+        before = legacy.get(rid)
+        assert "uri" not in before["audio"]
+        sequence = legacy.change_sequence()
+        legacy_layout(legacy, empty_tables=empty_tables)
+    with AkousmataStore(root) as upgraded, AkousmataStore(tmp_path / "next") as destination:
+        proof = upgraded.conn.execute("SELECT target_sha256 FROM overlay_target_history").fetchone()
+        assert proof and proof[0] == overlay["target_record_sha256"]
+        assert upgraded.change_sequence() == sequence
+        assert upgraded.get(rid) == before
+        assert upgraded.read_auditum_bytes(summary["genesis_id"]) == original
+        for clear in (False, True):
+            if clear:
+                upgraded.conn.execute("DELETE FROM overlay_target_history")
+                upgraded.conn.commit()
+            restored = upgraded.export_record_as_auditum(rid)
+            destination.put_auditum(restored, import_akousma=True)
+            assert destination.get(rid) == before
+            assert destination.list_overlays(rid) == [overlay]
+            assert destination.effective_record(rid)["summary"] == "retained title"
+        assert upgraded.conn.execute("SELECT count(*) FROM overlay_target_history").fetchone()[0] == 1
+        assert not upgraded.conn.in_transaction
+
+
+def test_upgrade_matching_another_snapshot_cannot_expand_scope(tmp_path):
+    data = b"shared bytes"
+    digest = hashlib.sha256(data).hexdigest()
+    root = tmp_path / "legacy"
+    with AkousmataStore(tmp_path / "source") as source, AkousmataStore(root) as host:
+        rid = source.put(base(uri=source.put_audio(data), content_hash=digest))
+        first = source.export_record_as_auditum(rid, media_release_audience="research")
+        grant = bridge.auditum_summary_for_index(first)
+        host.approve_auditum_media(grant["archive_sha256"], audience="research", receipt_ids=grant["head_ids"])
+        host.put_auditum(first, import_akousma=True, audience="research")
+        later = source.get(rid)
+        later["provenance"]["rights_note"] = "changed"
+        source.put(later)
+        snapshot = host.put_auditum(source.export_record_as_auditum(rid))
+        host.approve_auditum_media(snapshot["archive_sha256"], audience="owner_local", local_snapshot=True)
+        legacy_layout(host, empty_tables=False)
+    with AkousmataStore(root) as upgraded:
+        assert upgraded.conn.execute("SELECT count(*) FROM auditum_materialized").fetchone()[0] == 2
+        assert not upgraded.canonical_media_allowed(rid, digest)
+        assert not upgraded.canonical_media_allowed(rid, digest, audience="public")
+
+
+def test_feature_restore_requires_the_original_placeholder():
+    raw = b"[0.237]"
+    digest = hashlib.sha256(raw).hexdigest()
+    name = f"features/sha256/{digest}.json"
+    item = {"path": name, "json_path": ["capture", "seconds"], "sha256": digest}
+    record = {"capture": {"seconds": 30}}
+    with pytest.raises(ValueError, match="binding"):
+        bridge._restore_offloaded_features(record, [item], {name: raw})
+    assert record["capture"]["seconds"] == 30

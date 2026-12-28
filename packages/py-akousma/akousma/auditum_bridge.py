@@ -392,70 +392,46 @@ def _is_feature(key, value):
     )
 
 
-def _contains_features(value):
+def _contains_features(value, key=""):
+    if _is_feature(key, value):
+        return True
     if isinstance(value, dict):
-        return any(_is_feature(k, item) or _contains_features(item) for k, item in value.items())
+        return any(_contains_features(item, k) for k, item in value.items())
     return isinstance(value, list) and any(_contains_features(item) for item in value)
 
 
-def _offload_large_features(
-    obj: Any,
-    path: list[str],
-    *,
-    threshold_bytes: int,
-    offloaded_records: list[dict[str, Any]],
-    feature_blobs: dict[str, tuple[bytes, str, str]],
-) -> Any:
-    """Extract large DSP/spectral/similarity arrays or dicts into features/sha256/<hex>.json."""
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            child_path = [*path, k]
-            if isinstance(v, (list, dict)):
-                raw_bytes = json.dumps(v, sort_keys=True, separators=(",", ":")).encode("utf-8")
-                should_offload = _is_feature(k, v) or (
-                    len(raw_bytes) >= threshold_bytes
-                    and (
-                        isinstance(v, list)
-                        or k in _FEATURE_OFFLOAD_KEYS
-                        or not any(isinstance(sub, (dict, list)) for sub in v.values())
-                    )
-                )
-                if should_offload:
-                    fsha = hashlib.sha256(raw_bytes).hexdigest()
-                    fpath = f"features/sha256/{fsha}.json"
-                    fkind = f"akousma.{k}"[:128]
-                    feature_blobs[fsha] = (raw_bytes, "json", "application/json")
-                    offloaded_records.append({
-                        "json_path": child_path,
-                        "sha256": fsha,
-                        "path": fpath,
-                        "mime": "application/json",
-                        "kind": fkind,
-                        "bytes": len(raw_bytes),
-                    })
-                    out[k] = {"$auditum_feature_ref": f"sha256:{fsha}", "path": fpath}
-                    continue
-            out[k] = _offload_large_features(
-                v,
-                child_path,
-                threshold_bytes=threshold_bytes,
-                offloaded_records=offloaded_records,
-                feature_blobs=feature_blobs,
-            )
-        return out
-    if isinstance(obj, list):
-        return [
-            _offload_large_features(
-                item,
-                [*path, str(i)],
-                threshold_bytes=threshold_bytes,
-                offloaded_records=offloaded_records,
-                feature_blobs=feature_blobs,
-            )
-            for i, item in enumerate(obj)
-        ]
-    return deepcopy(obj)
+def _offload_features(record, threshold_bytes):
+    """Replace vectors throughout the record before constructing any public layer."""
+    references = []
+    blobs = {}
+
+    def visit(value, path):
+        if not isinstance(value, (dict, list)):
+            return deepcopy(value)
+        key = path[-1] if path else ""
+        # Preserve the size fallback for untyped producer payloads. Never
+        # replace a required structural field just because it is large.
+        size_candidate = (
+            len(path) > 1 and path[0] in ("listening", "annotations", "extensions")
+            and (isinstance(value, list) or not any(isinstance(v, (dict, list)) for v in value.values()))
+        )
+        feature = _is_feature(key, value)
+        if feature or size_candidate:
+            raw = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if feature or len(raw) >= threshold_bytes:
+                digest = hashlib.sha256(raw).hexdigest()
+                filename = f"features/sha256/{digest}.json"
+                blobs[digest] = (raw, "json", "application/json")
+                references.append({
+                    "json_path": path, "sha256": digest, "path": filename,
+                    "mime": "application/json", "kind": f"akousma.{key}"[:128], "bytes": len(raw),
+                })
+                return {"$auditum_feature_ref": f"sha256:{digest}", "path": filename}
+        if isinstance(value, dict):
+            return {k: visit(v, [*path, k]) for k, v in value.items()}
+        return [visit(v, [*path, str(i)]) for i, v in enumerate(value)]
+
+    return visit(record, []), references, blobs
 
 
 def _restore_offloaded_features(
@@ -466,30 +442,29 @@ def _restore_offloaded_features(
     for item in offloaded_records:
         fpath = item.get("path")
         jpath = item.get("json_path")
-        if (not isinstance(fpath, str) or not _FEATURE_PATH_RE.fullmatch(fpath)
-                or not isinstance(jpath, list) or not jpath or jpath[0] not in ("listening", "extensions", "annotations")
-                or not all(isinstance(key, str) for key in jpath)):
+        match = _FEATURE_PATH_RE.fullmatch(fpath) if isinstance(fpath, str) else None
+        if (not match or match[1] != item.get("sha256") or not isinstance(jpath, list)
+                or not jpath or not all(isinstance(key, str) for key in jpath)):
             raise ValueError("Invalid offloaded feature path")
         raw = payloads.get(fpath)
         if raw is None:
             continue
-        value = json.loads(raw.decode("utf-8"))
-        cur: Any = root
-        ok = True
-        for seg in jpath[:-1]:
-            if isinstance(cur, dict) and seg in cur:
-                cur = cur[seg]
-            elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
-                cur = cur[int(seg)]
+        # Open top-level fields have no fixed path allowlist. Require the
+        # original, digest-bound placeholder at the exact restoration site.
+        cur = root
+        for seg in jpath:
+            parent = cur
+            if isinstance(parent, dict) and seg in parent:
+                key = seg
+            elif isinstance(parent, list) and seg.isdecimal() and int(seg) < len(parent):
+                key = int(seg)
             else:
-                ok = False
-                break
-        if ok:
-            last = jpath[-1]
-            if isinstance(cur, dict):
-                cur[last] = value
-            elif isinstance(cur, list) and last.isdigit() and int(last) < len(cur):
-                cur[int(last)] = value
+                raise ValueError("Invalid offloaded feature path")
+            cur = parent[key]
+        expected = {"$auditum_feature_ref": "sha256:" + match[1], "path": fpath}
+        if cur != expected or hashlib.sha256(raw).hexdigest() != match[1]:
+            raise ValueError("Offloaded feature binding mismatch")
+        parent[key] = json.loads(raw.decode("utf-8"))
 
 
 def _extract_observation_tiers(record: dict[str, Any], namespace: str | None) -> list[dict[str, Any]]:
@@ -754,6 +729,7 @@ def akousma_to_auditum(
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
     export_context: dict[str, Any] | None = None,
+    approved_features: list[str] | None = None,
     local_only: bool = True,
     authority: str | None = None,
     overlays: list[dict[str, Any]] | None = None,
@@ -782,6 +758,14 @@ def akousma_to_auditum(
             if isinstance(obj, dict) for key in ("privacy", "visibility"))
         or blocks_untyped_prose(retained_covenant(record))
     )
+    if approved_features is not None:
+        if "approved_feature" in (export_context or {}):
+            raise ValueError("Supply a single feature approval list")
+        if not isinstance(approved_features, list) or not all(
+            isinstance(d, str) and _SHA256_HEX_RE.fullmatch(d) for d in approved_features
+        ):
+            raise ValueError("Feature approvals require exact SHA-256 digests")
+        export_context = {**(export_context or {}), "approved_feature": approved_features}
     nonlocal_export = target_projection != "full" or not local_only or export_context is not None or bool(strip_audiences)
     destination = (export_context or {}).get("destination_audience", media_release_audience)
     if media_release_audience and destination != media_release_audience:
@@ -790,6 +774,11 @@ def akousma_to_auditum(
         raise ValueError("Cannot export a forgotten akousma")
     record = _extract_private_entries({k: v for k, v in record.items() if k != "location"},
                                       [], private_entries, private_account)
+    # Scan before deriving the profile, observation tiers or public metadata.
+    offloaded_records = []
+    feature_blobs = {}
+    if offload_features or nonlocal_export:
+        record, offloaded_records, feature_blobs = _offload_features(record, feature_offload_threshold_bytes)
     created_at = _normalize_rfc3339(record.get("created_at"))
     prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
     originating_app = str(prov.get("originating_app") or "earworm")
@@ -841,29 +830,6 @@ def akousma_to_auditum(
             "private_note",
             "private_entries",
             {"private_entries": private_entries},
-        )
-
-    # 2. Offload heavy DSP / spectral / similarity arrays into features/sha256/<hex>.json
-    offloaded_records: list[dict[str, Any]] = []
-    feature_blobs: dict[str, tuple[bytes, str, str]] = {}
-    if offload_features or nonlocal_export:
-        clean_listening = _offload_large_features(
-            clean_listening,
-            ["listening"],
-            threshold_bytes=feature_offload_threshold_bytes,
-            offloaded_records=offloaded_records,
-            feature_blobs=feature_blobs,
-        )
-        clean_annotations = _offload_large_features(
-            clean_annotations, ["annotations"], threshold_bytes=feature_offload_threshold_bytes,
-            offloaded_records=offloaded_records, feature_blobs=feature_blobs,
-        )
-        clean_extensions = _offload_large_features(
-            clean_extensions,
-            ["extensions"],
-            threshold_bytes=feature_offload_threshold_bytes,
-            offloaded_records=offloaded_records,
-            feature_blobs=feature_blobs,
         )
 
     # 3. Resolve audio and build 5-state MediaEntry + export-safe audio_meta
