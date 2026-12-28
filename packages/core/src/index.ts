@@ -1717,3 +1717,18 @@ function removeUndefined(value: unknown): unknown {
 
 export type { EmbeddingSpace, AnalysisEvidence, ModelDeployment } from "./modelEcology.js";
 export type { RepresentationForm, RepresentationRole, Representation, RepresentationAccess, RepresentationOutput, RepresentationRecord, RepresentationMeasurement } from "./representations.js";
+export {
+  AUDITUM_AKOUSMA_PROFILE_ID,
+  AUDITUM_CORE_PROFILE_ID,
+  AUDITUM_GOVERNANCE_PROFILE_ID,
+  buildAuditumAkousmaProfile,
+  validateAuditumAkousmaProfile,
+  akousmaToAuditumLayers
+} from "./auditumProfile.js";
+export type {
+  AuditumDisclosureDraft,
+  AuditumAkousmaProfile,
+  AuditumProfileBuildResult,
+  AuditumLayerBundle
+} from "./auditumProfile.js";
+

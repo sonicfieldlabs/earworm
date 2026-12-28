@@ -26,6 +26,15 @@ SCHEMA_VERSION = "1.6.0"
 AUDITUM_CONTRACT = "earworm/auditum/v2"
 LEGACY_AUDITUM_CONTRACT = "earworm/auditum/v1"
 FORGETTING_RECEIPT_CONTRACT = "earworm/forgetting-receipt/v1"
+OVERLAY_CONTRACT = "earworm/record-overlay/v1"
+OVERLAY_KINDS = (
+    "summary_rename",
+    "evaluation",
+    "relation",
+    "annotation",
+    "lineage_attestation",
+    "relisten",
+)
 _SCHEMA_PATH = Path(__file__).with_name("akousma.schema.json")
 
 RELATION_TYPES = (
@@ -744,6 +753,8 @@ class AkousmataStore:
         "forgetting_receipts",
         "run_memories",
         "circuit_steps",
+        "record_overlays",
+        "auditum_records",
     })
     _REQUIRED_COLUMNS = frozenset({
         "lat",
@@ -765,6 +776,10 @@ class AkousmataStore:
         if self.objects_dir.is_symlink():
             raise ValueError("The object directory must not be a symlink")
         self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self.auditum_dir = self.root / "auditum"
+        if self.auditum_dir.is_symlink():
+            raise ValueError("The auditum directory must not be a symlink")
+        self.auditum_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "index.sqlite"
         self.conn = sqlite3.connect(self.db_path, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
@@ -879,6 +894,42 @@ class AkousmataStore:
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_circuit_session ON circuit_steps(session_id, at)",
                 "CREATE INDEX IF NOT EXISTS idx_circuit_source ON circuit_steps(source_key, at)",
+                """
+                CREATE TABLE IF NOT EXISTS record_overlays (
+                  overlay_id           TEXT PRIMARY KEY,
+                  target_akousma_id    TEXT NOT NULL,
+                  target_record_sha256 TEXT NOT NULL,
+                  parent_overlay_ids   TEXT NOT NULL,
+                  kind                 TEXT NOT NULL,
+                  created_at           TEXT NOT NULL,
+                  actor                TEXT NOT NULL,
+                  reason               TEXT,
+                  payload_json         TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_overlays_target ON record_overlays(target_akousma_id, created_at, overlay_id)",
+                """
+                CREATE TABLE IF NOT EXISTS auditum_records (
+                  genesis_id       TEXT PRIMARY KEY,
+                  head_ids_json    TEXT NOT NULL,
+                  profiles_json    TEXT NOT NULL,
+                  projection       TEXT NOT NULL,
+                  created_at       TEXT NOT NULL,
+                  subject          TEXT NOT NULL,
+                  logical_ids_json TEXT NOT NULL,
+                  akousma_id       TEXT,
+                  is_sfl_akousma   INTEGER NOT NULL DEFAULT 0,
+                  pruning          TEXT NOT NULL DEFAULT 'intact',
+                  has_disputes     INTEGER NOT NULL DEFAULT 0,
+                  has_absences     INTEGER NOT NULL DEFAULT 0,
+                  archive_sha256   TEXT NOT NULL,
+                  archive_path     TEXT NOT NULL,
+                  summary_json     TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_auditum_akousma ON auditum_records(akousma_id)",
+                "CREATE INDEX IF NOT EXISTS idx_auditum_created ON auditum_records(created_at)",
+                "CREATE INDEX IF NOT EXISTS idx_auditum_projection ON auditum_records(projection)",
             ):
                 self.conn.execute(ddl)
             # v0.3: location columns, hoisted from record["location"] so the
@@ -1727,6 +1778,7 @@ class AkousmataStore:
             self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM listener_type_index WHERE akousma_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM circuit_steps WHERE akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM record_overlays WHERE target_akousma_id=?", (akousma_id,))
             self.conn.commit()
         except Exception:
             if owns_tx and self.conn.in_transaction:
@@ -1962,6 +2014,544 @@ class AkousmataStore:
     def close(self) -> None:
         self.conn.close()
 
+    # --- append-only record overlays (Rule 7 immutable base receipt) --------
+    def record_sha256(self, akousma_id: str) -> str | None:
+        """Return canonical SHA-256 hex digest of the stored immutable record JSON."""
+        from .auditum_bridge import canonical_legacy_sha256
+
+        record = self.get(akousma_id)
+        return canonical_legacy_sha256(record) if record is not None else None
+
+    def append_overlay(
+        self,
+        akousma_id: str,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        actor: str = "operator",
+        reason: str | None = None,
+        parent_overlay_ids: Iterable[str] | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Append an immutable overlay targeting an existing akousma without mutating akousmata.record."""
+        from copy import deepcopy
+        from auditum.jcs import sha256_jcs
+
+        from .auditum_bridge import _nonfinite, canonical_legacy_sha256
+
+        if kind not in OVERLAY_KINDS:
+            raise ValueError(f"append_overlay: unknown kind {kind!r}. Valid kinds: {', '.join(OVERLAY_KINDS)}")
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValueError("append_overlay: actor must be a non-empty string")
+        if not isinstance(payload, dict) or _nonfinite(payload):
+            raise ValueError("append_overlay: payload must be a finite JSON object")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("append_overlay: reason must be a non-empty string when provided")
+
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.forgotten(akousma_id) is not None:
+                raise ValueError(f"akousma {akousma_id!r} has a forgetting receipt and cannot accept overlays")
+            base = self.get(akousma_id)
+            if base is None:
+                raise ValueError(f"akousma {akousma_id!r} not found in store")
+
+            target_sha = canonical_legacy_sha256(base)
+            existing_rows = self.conn.execute(
+                "SELECT overlay_id, parent_overlay_ids FROM record_overlays WHERE target_akousma_id=?",
+                (akousma_id,),
+            ).fetchall()
+            existing_ids = {row["overlay_id"] for row in existing_rows}
+
+            if parent_overlay_ids is None:
+                referenced: set[str] = set()
+                for row in existing_rows:
+                    referenced.update(json.loads(row["parent_overlay_ids"]))
+                parents = sorted(existing_ids - referenced)
+            else:
+                parents = sorted({str(pid) for pid in parent_overlay_ids})
+                unknown_parents = set(parents) - existing_ids
+                if unknown_parents:
+                    raise ValueError(
+                        f"append_overlay: unknown parent_overlay_ids for {akousma_id!r}: {sorted(unknown_parents)}"
+                    )
+
+            ts = created_at or _utc_now()
+            overlay_body: dict[str, Any] = {
+                "contract": OVERLAY_CONTRACT,
+                "target_akousma_id": akousma_id,
+                "target_record_sha256": target_sha,
+                "parent_overlay_ids": parents,
+                "kind": kind,
+                "created_at": ts,
+                "actor": actor.strip(),
+                "payload": deepcopy(payload),
+            }
+            if reason is not None:
+                overlay_body["reason"] = reason.strip()
+
+            overlay_id = sha256_jcs(overlay_body)
+            self.conn.execute(
+                """INSERT OR IGNORE INTO record_overlays
+                   (overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                    kind, created_at, actor, reason, payload_json)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    overlay_id,
+                    akousma_id,
+                    target_sha,
+                    json.dumps(parents),
+                    kind,
+                    ts,
+                    actor.strip(),
+                    reason.strip() if reason is not None else None,
+                    json.dumps(payload, sort_keys=True),
+                ),
+            )
+            if owns_tx:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+
+        return {"overlay_id": overlay_id, **overlay_body}
+
+    def list_overlays(self, akousma_id: str, *, kind: str | None = None) -> list[dict[str, Any]]:
+        """Return append-only overlays for an akousma in chronological order."""
+        if kind is not None and kind not in OVERLAY_KINDS:
+            raise ValueError(f"list_overlays: unknown kind {kind!r}")
+        if kind is None:
+            rows = self.conn.execute(
+                """SELECT overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                          kind, created_at, actor, reason, payload_json
+                   FROM record_overlays
+                   WHERE target_akousma_id=?
+                   ORDER BY created_at ASC, overlay_id ASC""",
+                (akousma_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                          kind, created_at, actor, reason, payload_json
+                   FROM record_overlays
+                   WHERE target_akousma_id=? AND kind=?
+                   ORDER BY created_at ASC, overlay_id ASC""",
+                (akousma_id, kind),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "overlay_id": row["overlay_id"],
+                "contract": OVERLAY_CONTRACT,
+                "target_akousma_id": row["target_akousma_id"],
+                "target_record_sha256": row["target_record_sha256"],
+                "parent_overlay_ids": json.loads(row["parent_overlay_ids"]),
+                "kind": row["kind"],
+                "created_at": row["created_at"],
+                "actor": row["actor"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            if row["reason"] is not None:
+                item["reason"] = row["reason"]
+            out.append(item)
+        return out
+
+    def effective_record(self, akousma_id: str) -> dict[str, Any] | None:
+        """Compute the non-destructive effective view by folding append-only overlays over get(akousma_id).
+
+        ``store.get(akousma_id)`` always returns the untouched original immutable record.
+        """
+        from copy import deepcopy
+
+        base = self.get(akousma_id)
+        if base is None:
+            return None
+        effective = deepcopy(base)
+        for overlay in self.list_overlays(akousma_id):
+            kind = overlay["kind"]
+            payload = overlay["payload"]
+            if kind == "summary_rename":
+                if "summary" in payload:
+                    effective["summary"] = payload["summary"]
+                if isinstance(payload.get("tags"), list):
+                    tags = list(effective.get("tags") or [])
+                    for t in payload["tags"]:
+                        if t not in tags:
+                            tags.append(t)
+                    effective["tags"] = tags
+            elif kind == "evaluation":
+                exts = effective.setdefault("extensions", {})
+                if isinstance(payload.get("namespace"), str) and "value" in payload:
+                    exts[payload["namespace"]] = deepcopy(payload["value"])
+                else:
+                    eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
+                    eval_block.update(deepcopy(payload))
+                    exts["algophony.eval"] = eval_block
+            elif kind == "relation":
+                lineage = effective.setdefault("lineage", {"parent_akousma_ids": []})
+                existing_rels = list(lineage.get("relations") or [])
+                candidates: list[dict[str, Any]] = []
+                if isinstance(payload.get("relations"), list):
+                    candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
+                elif isinstance(payload.get("relation"), dict):
+                    candidates.append(payload["relation"])
+                elif "type" in payload and "target_akousma_id" in payload:
+                    candidates.append(payload)
+                for rel in candidates:
+                    if rel not in existing_rels:
+                        existing_rels.append(deepcopy(rel))
+                lineage["relations"] = existing_rels
+            elif kind == "annotation":
+                ann = effective.setdefault("annotations", {})
+                if isinstance(payload.get("key"), str) and "value" in payload:
+                    ann[payload["key"]] = deepcopy(payload["value"])
+                else:
+                    for k, v in payload.items():
+                        if k == "tags" and isinstance(v, list):
+                            tags = list(effective.get("tags") or [])
+                            for t in v:
+                                if t not in tags:
+                                    tags.append(t)
+                            effective["tags"] = tags
+                        else:
+                            ann[k] = deepcopy(v)
+            elif kind == "lineage_attestation":
+                exts = effective.setdefault("extensions", {})
+                att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
+                att_entry = deepcopy(payload)
+                att_entry.setdefault("overlay_id", overlay["overlay_id"])
+                att_entry.setdefault("supersedes_owner_record", False)
+                att_list.append(att_entry)
+                exts["lineage_attestations"] = att_list
+            elif kind == "relisten":
+                exts = effective.setdefault("extensions", {})
+                rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
+                rel_list.append({
+                    "overlay_id": overlay["overlay_id"],
+                    "created_at": overlay["created_at"],
+                    "actor": overlay["actor"],
+                    "payload": deepcopy(payload),
+                })
+                exts["relisten_overlays"] = rel_list
+                ns = payload.get("namespace")
+                entry = payload.get("entry")
+                if isinstance(ns, str) and isinstance(entry, dict):
+                    listening = effective.setdefault("listening", {})
+                    if ns not in listening:
+                        listening[ns] = deepcopy(entry)
+        return effective
+
+    # --- unified .auditum archive index (Tier 0 external + SFL profile) -----
+    def _auditum_tombstone_registry(self) -> dict[str, dict[str, list[str]]]:
+        """Collect forgetting tombstones across stored .auditum archives for monotonic enforcement."""
+        registry: dict[str, dict[str, set[str]]] = {}
+        for row in self.conn.execute("SELECT genesis_id, summary_json FROM auditum_records").fetchall():
+            summary = json.loads(row["summary_json"])
+            tombstones = summary.get("forgetting_tombstones") or []
+            if not tombstones:
+                continue
+            bucket = registry.setdefault(
+                row["genesis_id"],
+                {"pruned_layer_ids": set(), "pruned_media_sha256": set(), "pruned_disclosure_ids": set()},
+            )
+            for item in tombstones:
+                bucket["pruned_layer_ids"].update(item.get("pruned_layer_ids") or [])
+                bucket["pruned_media_sha256"].update(item.get("pruned_media_sha256") or [])
+                bucket["pruned_disclosure_ids"].update(item.get("pruned_disclosure_ids") or [])
+        return {
+            gid: {k: sorted(v) for k, v in bag.items()}
+            for gid, bag in registry.items()
+        }
+
+    def _store_auditum_bytes(self, data: bytes) -> tuple[str, Path]:
+        digest = sha256(data).hexdigest()
+        shard = self.auditum_dir / digest[:2]
+        dest = shard / f"{digest}.auditum"
+        if any(p.is_symlink() for p in (self.auditum_dir, shard, dest)):
+            raise ValueError("The auditum storage path must not contain a symlink")
+        shard.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            if sha256(dest.read_bytes()).hexdigest() != digest:
+                raise ValueError("Existing auditum object content differs from its digest")
+            return digest, dest
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w+b", prefix=".auditum-", dir=shard, delete=False) as fp:
+                staged = Path(fp.name)
+                fp.write(data)
+                fp.flush()
+                os.fsync(fp.fileno())
+            try:
+                os.link(staged, dest)
+            except FileExistsError:
+                if sha256(dest.read_bytes()).hexdigest() != digest:
+                    raise ValueError("Existing auditum object content differs from its digest")
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        return digest, dest
+
+    def put_auditum(
+        self,
+        path_or_bytes: Path | str | bytes,
+        *,
+        verify_signatures: bool = False,
+        import_akousma: bool = False,
+    ) -> dict[str, Any]:
+        """Verify, enforce monotonic forgetting tombstones, store, and index a .auditum archive."""
+        import auditum as auditum_pkg
+
+        from .auditum_bridge import auditum_summary_for_index, auditum_to_akousma
+
+        if isinstance(path_or_bytes, bytes):
+            raw_bytes = path_or_bytes
+        else:
+            src = Path(path_or_bytes)
+            if src.is_dir():
+                with tempfile.TemporaryDirectory(prefix="akousma-pack-") as tmp_str:
+                    packed_tmp = Path(tmp_str) / "packed.auditum"
+                    auditum_pkg.pack(src, packed_tmp, overwrite=True, verify_signatures=verify_signatures)
+                    raw_bytes = packed_tmp.read_bytes()
+            else:
+                raw_bytes = src.read_bytes()
+
+        # Check forgetting receipts and existing tombstones BEFORE admitting the archive
+        registry = self._auditum_tombstone_registry()
+        summary = auditum_summary_for_index(
+            raw_bytes,
+            verify_signatures=verify_signatures,
+            registry=registry,
+        )
+
+        forgotten_ids = {r["akousma_id"] for r in self.forgetting_receipts()}
+        genesis_id = summary["genesis_id"]
+        if genesis_id in forgotten_ids:
+            raise ValueError(f"Auditum {genesis_id!r} has a forgetting receipt and cannot be resurrected")
+        if summary["akousma_id"] and summary["akousma_id"] in forgotten_ids:
+            raise ValueError(
+                f"Auditum references forgotten akousma {summary['akousma_id']!r} and cannot be resurrected"
+            )
+        for lid in summary["logical_ids"]:
+            if isinstance(lid, str) and lid.startswith("urn:sfl:akousma:"):
+                aid = lid.removeprefix("urn:sfl:akousma:")
+                if aid in forgotten_ids:
+                    raise ValueError(f"Auditum logical_id {lid!r} references forgotten akousma and cannot be resurrected")
+        # Also block re-import of any pruned layer/genesis across stored forgetting tombstones
+        for reg_bag in registry.values():
+            if genesis_id in reg_bag["pruned_layer_ids"]:
+                raise ValueError(f"Auditum genesis {genesis_id!r} is pruned by a forgetting tombstone and cannot be resurrected")
+
+        archive_sha, dest = self._store_auditum_bytes(raw_bytes)
+        rel_path = dest.relative_to(self.root).as_posix()
+        summary["archive_sha256"] = archive_sha
+        summary["archive_path"] = rel_path
+
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO auditum_records
+                   (genesis_id, head_ids_json, profiles_json, projection, created_at, subject,
+                    logical_ids_json, akousma_id, is_sfl_akousma, pruning, has_disputes,
+                    has_absences, archive_sha256, archive_path, summary_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    genesis_id,
+                    json.dumps(summary["head_ids"]),
+                    json.dumps(summary["profiles"]),
+                    summary["projection"],
+                    summary["created_at"],
+                    summary["subject"],
+                    json.dumps(summary["logical_ids"]),
+                    summary["akousma_id"],
+                    1 if summary["is_sfl_akousma"] else 0,
+                    summary["pruning"],
+                    1 if summary["has_disputes"] else 0,
+                    1 if summary["has_absences"] else 0,
+                    archive_sha,
+                    rel_path,
+                    json.dumps(summary, sort_keys=True),
+                ),
+            )
+            if owns_tx:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+
+        if import_akousma and summary["is_sfl_akousma"]:
+            rec = auditum_to_akousma(raw_bytes, verify_signatures=verify_signatures, registry=registry)
+            if self.get(rec["akousma_id"]) is None:
+                # Store embedded audio bytes into content-addressed objects/ if present
+                for m in summary["media"]:
+                    if m.get("status") == "embedded" and "sha256" in m and "path" in m:
+                        sl = auditum_pkg.locate_media_slice(dest, m["sha256"])
+                        if sl is not None:
+                            audio_bytes = raw_bytes[sl.data_start : sl.data_end]
+                            ext = m["path"].rsplit(".", 1)[-1].lower() if "." in m["path"] else "wav"
+                            uri = self.put_audio(audio_bytes, ext=ext)
+                            if isinstance(rec.get("audio"), dict):
+                                rec["audio"]["uri"] = uri
+                self.put(rec)
+
+        return summary
+
+    def get_auditum(self, genesis_id: str) -> dict[str, Any] | None:
+        """Return indexed metadata summary for a stored .auditum archive by genesis_id."""
+        row = self.conn.execute(
+            "SELECT summary_json, archive_path, archive_sha256 FROM auditum_records WHERE genesis_id=?",
+            (genesis_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        summary = json.loads(row["summary_json"])
+        summary["archive_path"] = row["archive_path"]
+        summary["archive_sha256"] = row["archive_sha256"]
+        return summary
+
+    def read_auditum_bytes(self, genesis_id: str) -> bytes | None:
+        """Read and verify the stored packed .auditum bytes for a genesis_id."""
+        row = self.conn.execute(
+            "SELECT archive_path, archive_sha256 FROM auditum_records WHERE genesis_id=?",
+            (genesis_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        full = (self.root / row["archive_path"]).resolve()
+        if not full.is_relative_to(self.auditum_dir.resolve()) or full.is_symlink() or not full.is_file():
+            return None
+        data = full.read_bytes()
+        if sha256(data).hexdigest() != row["archive_sha256"]:
+            raise ValueError(f"Stored .auditum archive {genesis_id!r} failed SHA-256 verification")
+        return data
+
+    def list_auditums(
+        self,
+        *,
+        profile: str | None = None,
+        projection: str | None = None,
+        is_sfl_akousma: bool | None = None,
+        akousma_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List indexed .auditum records (external Tier 0 and SFL-profiled), newest first."""
+        if offset < 0:
+            raise ValueError("list_auditums: offset must be nonnegative")
+        clauses: list[str] = []
+        args: list[Any] = []
+        if projection is not None:
+            clauses.append("projection=?")
+            args.append(projection)
+        if is_sfl_akousma is not None:
+            clauses.append("is_sfl_akousma=?")
+            args.append(1 if is_sfl_akousma else 0)
+        if akousma_id is not None:
+            clauses.append("akousma_id=?")
+            args.append(akousma_id)
+        if profile is not None:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(auditum_records.profiles_json) AS je WHERE je.value=?)")
+            args.append(profile)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.extend((limit, offset))
+        rows = self.conn.execute(
+            f"SELECT summary_json, archive_path, archive_sha256 FROM auditum_records {where} "
+            "ORDER BY created_at DESC, genesis_id DESC LIMIT ? OFFSET ?",
+            args,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            summary = json.loads(row["summary_json"])
+            summary["archive_path"] = row["archive_path"]
+            summary["archive_sha256"] = row["archive_sha256"]
+            out.append(summary)
+        return out
+
+    def export_record_as_auditum(
+        self,
+        akousma_id: str,
+        output_path: Path | str | None = None,
+        *,
+        apply_overlays: bool = True,
+        **kwargs: Any,
+    ) -> Path | bytes:
+        """Export a stored akousma (preserving immutable base + append-only overlays) as a verified .auditum."""
+        from .auditum_bridge import akousma_to_auditum
+
+        base = self.get(akousma_id)
+        if base is None:
+            raise ValueError(f"akousma {akousma_id!r} not found in store")
+        overlays = self.list_overlays(akousma_id) if apply_overlays else []
+        return akousma_to_auditum(
+            base,
+            store=self,
+            output_path=output_path,
+            overlays=overlays,
+            **kwargs,
+        )
+
+    def forget_auditum(
+        self,
+        genesis_id: str,
+        *,
+        actor: str = "operator",
+        reason: str = "forget requested",
+    ) -> dict[str, Any] | None:
+        """Forget an indexed .auditum archive and write a content-free non-resurrection receipt."""
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        unlink_path: Path | None = None
+        try:
+            row = self.conn.execute(
+                "SELECT archive_path FROM auditum_records WHERE genesis_id=?",
+                (genesis_id,),
+            ).fetchone()
+            if row is None:
+                if owns_tx and self.conn.in_transaction:
+                    self.conn.rollback()
+                return None
+            others = self.conn.execute(
+                "SELECT genesis_id FROM auditum_records WHERE archive_path=? AND genesis_id<>?",
+                (row["archive_path"], genesis_id),
+            ).fetchall()
+            if not others:
+                candidate = (self.root / row["archive_path"]).resolve()
+                if candidate.is_relative_to(self.auditum_dir.resolve()) and not candidate.is_symlink():
+                    unlink_path = candidate
+            receipt = {
+                "receipt_id": new_id("fgt"),
+                "contract": FORGETTING_RECEIPT_CONTRACT,
+                "akousma_id": genesis_id,
+                "created_at": _utc_now(),
+                "actor": actor,
+                "reason": reason,
+                "record_deleted": True,
+                "audio_deletion_requested": False,
+                "audio_deleted": False,
+                "shared_audio_preserved": False,
+                "recovery": "The Auditum archive is not recoverable from this store.",
+            }
+            self.conn.execute(
+                "INSERT INTO forgetting_receipts (receipt_id, akousma_id, created_at, actor, reason, receipt) VALUES (?,?,?,?,?,?)",
+                (receipt["receipt_id"], genesis_id, receipt["created_at"], actor, reason, json.dumps(receipt)),
+            )
+            self.conn.execute("DELETE FROM auditum_records WHERE genesis_id=?", (genesis_id,))
+            if owns_tx:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        if unlink_path is not None:
+            unlink_path.unlink(missing_ok=True)
+        return receipt
+
     def __enter__(self) -> "AkousmataStore":
         return self
 
@@ -1974,6 +2564,8 @@ __all__ = [
     "AUDITUM_CONTRACT",
     "LEGACY_AUDITUM_CONTRACT",
     "FORGETTING_RECEIPT_CONTRACT",
+    "OVERLAY_CONTRACT",
+    "OVERLAY_KINDS",
     "RELATION_TYPES",
     "PIPELINE_EFFECTS",
     "LOCATION_SOURCES",

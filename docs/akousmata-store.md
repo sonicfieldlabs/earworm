@@ -200,6 +200,21 @@ recurrences, series — is walkable in both directions without confusing it with
   JSON1 `json_each` instead of parsing every record blob in Python, with the
   old scan kept as a fallback for JSON1-less builds.
 
+### Append-only record overlays and `.auditum` index (v0.12.0, `[source]` `[unit-tested]`)
+
+- `record_overlays` stores immutable content-addressed overlays
+  (`overlay_id = sha256(JCS(overlay))`) targeting an existing `akousma_id` and
+  its canonical `target_record_sha256` across six kinds: `summary_rename`,
+  `evaluation`, `relation`, `annotation`, `lineage_attestation`, and `relisten`.
+- `append_overlay()` never mutates the underlying `akousmata.record` row or its
+  SHA-256 digest; `get()` always returns the original stored record, while
+  `effective_record()` folds `list_overlays()` non-destructively.
+- `auditum_records` indexes both SFL-profiled (`org.sonicfieldlabs.akousma/1`)
+  and plain external Tier 0 `.auditum` archives (`put_auditum`, `get_auditum`,
+  `read_auditum_bytes`, `list_auditums`, `export_record_as_auditum`,
+  `forget_auditum`), checking `forgetting_receipts()` and stored forgetting
+  tombstones before import so forgotten records are never resurrected.
+
 ## Access
 
 All three apps use the reference implementation rather than talking to SQLite directly:

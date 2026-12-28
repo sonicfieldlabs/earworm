@@ -27,6 +27,20 @@ Source 0.10.1 adds opt-in `RepresentationStore` custody and shared
 `MaterialTerms`. Exact artifact bytes, immutable records, current uses and
 return lineage are admitted together. See [Representation custody](../../docs/representation-custody.md).
 
+Source 0.12.0 (`[source]` `[unit-tested]`) vendors `auditum` `0.1.0` offline
+under `vendor/` and adds:
+- `akousma.auditum_bridge`: lossless bidirectional `akousma_to_auditum()` /
+  `auditum_to_akousma()` for the opt-in `org.sonicfieldlabs.akousma/1` profile
+  (isolating `location`, `_private_answers`, and local URIs into Merkle-isolated
+  `disclosures/`, offloading large DSP arrays to `features/sha256/`, and keeping
+  covenants strictly `content_included: false`) plus neutral
+  `auditum_summary_for_index()` for external Tier 0 `.auditum` files.
+- `AkousmataStore` append-only `record_overlays` (`append_overlay`,
+  `list_overlays`, `effective_record`) that never mutate stored `akousmata.record`
+  JSON or SHA-256 digests, and unified `.auditum` indexing (`put_auditum`,
+  `get_auditum`, `list_auditums`, `export_record_as_auditum`, `forget_auditum`)
+  with monotonic forgetting non-resurrection checks.
+
 ## Install
 
 ```sh
