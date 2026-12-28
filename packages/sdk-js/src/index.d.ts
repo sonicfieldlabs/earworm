@@ -714,3 +714,17 @@ export function foldRunMemory(memory: RunMemory, input: {
   heard_as?: string[]; modes?: string[]; declined?: boolean; repeated?: boolean;
 }): RunMemory;
 export function windowsSince(memory: RunMemory, sourceKey: string): number | null;
+export type {
+  AuditumDisclosureDraft,
+  AuditumAkousmaProfile,
+  AuditumProfileBuildResult,
+  AuditumLayerBundle
+} from "@earworm/core";
+export {
+  AUDITUM_AKOUSMA_PROFILE_ID,
+  AUDITUM_CORE_PROFILE_ID,
+  AUDITUM_GOVERNANCE_PROFILE_ID,
+  buildAuditumAkousmaProfile,
+  validateAuditumAkousmaProfile,
+  akousmaToAuditumLayers
+} from "@earworm/core";

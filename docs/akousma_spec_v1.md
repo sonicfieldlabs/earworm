@@ -1,4 +1,4 @@
-# Akousma — the sonic memory record (spec v1.8)
+# Akousma — the sonic memory record (spec v1.6 default; opt-in v1.7–v1.9)
 
 > **akousma** (ἄκουσμα, "a thing heard"; plural **akousmata**) — one sound's memory:
 > its audio, where it came from, what was heard in it, and how it relates to other sounds.
@@ -165,4 +165,7 @@ See [`akousmata-store.md`](./akousmata-store.md) for the shared store, and the P
 implementation in [`../packages/py-akousma`](../packages/py-akousma).
 
 
-Spec 1.8 opt-in additions and reader admission: [normative extension contract](../spec/akousma-1.8.md). Existing producer defaults remain unchanged.
+Opt-in extension contracts (existing producer defaults remain `1.6.0`):
+- Spec 1.7 draft: [`../spec/akousma-1.7-draft.md`](../spec/akousma-1.7-draft.md)
+- Spec 1.8 native evidence & spectral derivatives: [`../spec/akousma-1.8.md`](../spec/akousma-1.8.md)
+- Spec 1.9 representation records & custody: [`../spec/representation-records.md`](../spec/representation-records.md)

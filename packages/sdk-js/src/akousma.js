@@ -1,6 +1,8 @@
 import {record18Errors} from './spectral.js';
 import {record19Errors} from './representations.js';
 import { nextRecordErrors, NEXT_AUDITUM_CONTRACT } from "./record-evolution.js";
+import akousmaSchema from "@earworm/core/schemas/akousma.schema.json" with { type: "json" };
+import { compileContractSchema, schemaErrors } from "./listening-contracts.js";
 
 /* This Source Code Form is subject to the terms of the Mozilla Public
  * License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -209,7 +211,7 @@ export function createAkousma({
     const problems = captureErrors(capture, "capture");
     if (problems.length > 0) throw new Error(`createAkousma: ${problems.join("; ")}`);
   }
-  if (covenant) {
+  if (covenant != null) {
     const problems = covenantErrors(covenant, "covenant");
     if (problems.length > 0) throw new Error(`createAkousma: ${problems.join("; ")}`);
   }
@@ -295,21 +297,10 @@ function captureErrors(capture, path) {
 
 /* v1.3: covenant — under which ethics this was listened. Identity plus honest
  * absence (withheld, counted and attributed, never described). */
+const validateCovenant = compileContractSchema(akousmaSchema.properties.covenant);
+
 function covenantErrors(covenant, path) {
-  if (!covenant || typeof covenant !== "object" || Array.isArray(covenant)) {
-    return [`${path}: expected object`];
-  }
-  const errors = [];
-  if (typeof covenant.id !== "string" || covenant.id.length === 0) {
-    errors.push(`${path}.id: required non-empty string`);
-  }
-  if (covenant.commitments != null && (!Number.isInteger(covenant.commitments) || covenant.commitments < 0)) {
-    errors.push(`${path}.commitments: expected integer >= 0`);
-  }
-  if (covenant.withheld != null && !Array.isArray(covenant.withheld)) {
-    errors.push(`${path}.withheld: expected array`);
-  }
-  return errors;
+  return schemaErrors(validateCovenant, covenant).map(error => `${path}: ${error}`);
 }
 
 function auditumErrors(auditum, path) {

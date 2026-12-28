@@ -1,16 +1,23 @@
 [project]
 name = "akousma"
-version = "0.11.4"
+version = "0.12.0"
 description = "Python reference implementation of the Sonic Field akousma sonic-memory protocol (part of Earworm)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MPL-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Sonic Field Labs" }]
-dependencies = ["jsonschema>=4.22", "referencing>=0.35"]
+dependencies = [
+    "auditum>=0.2.0",
+    "jsonschema>=4.22",
+    "referencing>=0.35",
+]
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+
+[tool.uv.sources]
+auditum = { path = "vendor/auditum-0.2.0-py3-none-any.whl" }
 
 [build-system]
 requires = ["hatchling"]
@@ -22,4 +29,13 @@ artifacts = ["akousma/*.schema.json"]
 
 # Explicit source inputs exclude local reports, plans and operator state.
 [tool.hatch.build.targets.sdist]
-include = ["akousma", "pyproject.toml", "README.md", "LICENSE"]
+include = [
+    "akousma",
+    "pyproject.toml",
+    "README.md",
+    "LICENSE",
+    "vendor/*.whl",
+    "vendor/SHA256SUMS",
+    "vendor/compatibility.json",
+    "vendor/NOTICE.md",
+]

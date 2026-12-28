@@ -580,6 +580,7 @@
       "properties": {
         "id": {
           "type": "string",
+          "minLength": 1,
           "description": "The covenant's stable slug, optionally versioned: 'river-covenant/2'."
         },
         "name": {

@@ -8,6 +8,7 @@ See earworm/docs/akousma_spec_v1.md and earworm/docs/akousmata-store.md.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -26,6 +27,15 @@ SCHEMA_VERSION = "1.6.0"
 AUDITUM_CONTRACT = "earworm/auditum/v2"
 LEGACY_AUDITUM_CONTRACT = "earworm/auditum/v1"
 FORGETTING_RECEIPT_CONTRACT = "earworm/forgetting-receipt/v1"
+OVERLAY_CONTRACT = "earworm/record-overlay/v1"
+OVERLAY_KINDS = (
+    "summary_rename",
+    "evaluation",
+    "relation",
+    "annotation",
+    "lineage_attestation",
+    "relisten",
+)
 _SCHEMA_PATH = Path(__file__).with_name("akousma.schema.json")
 
 RELATION_TYPES = (
@@ -215,6 +225,8 @@ def _fallback_validation_errors(record: dict[str, Any]) -> list[str]:
 
     if isinstance(record.get("lineage"), dict) and "parent_akousma_ids" not in record["lineage"]:
         errors.append("lineage: 'parent_akousma_ids' is required")
+    if "covenant" in record:
+        errors.append("covenant: validation requires jsonschema")
     return errors
 
 
@@ -223,6 +235,19 @@ def _cached_schema_validator():
     from jsonschema import Draft7Validator
 
     return Draft7Validator(load_schema())
+
+
+@lru_cache(maxsize=1)
+def _covenant_validator():
+    validator = _cached_schema_validator()
+    return validator.evolve(schema=validator.schema["properties"]["covenant"])
+
+
+def _check_covenant(block: dict[str, Any]) -> None:
+    problem = next(_covenant_validator().iter_errors(block), None)
+    if problem is not None:
+        path = "/".join(str(part) for part in problem.path)
+        raise ValueError(f"covenant: invalid {path or 'block'} ({problem.validator})")
 
 
 def validation_errors(record: dict[str, Any], *, validate_native=None, resolve_object=None) -> list[str]:
@@ -344,7 +369,8 @@ def new_akousma(
         record["location"] = dict(location)
     if capture:
         record["capture"] = dict(capture)
-    if covenant:
+    if covenant is not None:
+        _check_covenant(covenant)
         record["covenant"] = dict(covenant)
     if auditum:
         record["auditum"] = dict(auditum)
@@ -478,12 +504,9 @@ def covenant(
     honest absence — what was withheld under its rules, counted and attributed,
     never described. The covenant's full text stays with its author; the
     record stays export-safe by construction."""
-    covenant_id = str(covenant_id).strip()
-    if not covenant_id:
+    if not isinstance(covenant_id, str) or not covenant_id.strip():
         raise ValueError("covenant: id must be a non-empty string")
-    if commitments is not None and int(commitments) < 0:
-        raise ValueError(f"covenant: commitments must be >= 0, got {commitments}")
-    block: dict[str, Any] = {"id": covenant_id}
+    block: dict[str, Any] = {"id": covenant_id.strip()}
     if name:
         block["name"] = name
     if version:
@@ -492,16 +515,19 @@ def covenant(
         block["contract"] = contract
     if sha256_hex:
         block["sha256"] = sha256_hex
-    if extends:
-        block["extends"] = [str(item) for item in extends]
-    if rules_applied:
-        block["rules_applied"] = [str(item) for item in rules_applied]
-    if withheld:
-        block["withheld"] = [dict(item) for item in withheld]
+    for key, items in (("extends", extends), ("rules_applied", rules_applied), ("withheld", withheld)):
+        if items is not None:
+            if isinstance(items, (str, bytes, dict)) or not isinstance(items, Iterable):
+                raise ValueError(f"covenant: {key} must be an array")
+            if values := list(items):
+                block[key] = values
     if commitments is not None:
-        block["commitments"] = int(commitments)
+        block["commitments"] = commitments
     if note:
         block["note"] = note
+    _check_covenant(block)
+    if "withheld" in block:
+        block["withheld"] = [dict(item) for item in block["withheld"]]
     return block
 
 
@@ -717,7 +743,171 @@ def default_store_path() -> Path:
     return base / "akousmata"
 
 
-class AkousmataStore:
+def topological_overlays(overlays: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order overlays topologically by parent_overlay_ids, breaking ties by (created_at, overlay_id)."""
+    by_id: dict[str, dict[str, Any]] = {}
+    for ov in overlays:
+        oid = ov.get("overlay_id")
+        if isinstance(oid, str) and oid:
+            by_id[oid] = ov
+    if len(by_id) != len(overlays):
+        raise ValueError("Missing or duplicate overlay identity")
+    children: dict[str, list[str]] = {oid: [] for oid in by_id}
+    indegree: dict[str, int] = {oid: 0 for oid in by_id}
+    for oid, ov in by_id.items():
+        parents = ov.get("parent_overlay_ids", [])
+        if (not isinstance(parents, list) or any(not isinstance(pid, str) or pid not in by_id for pid in parents)
+                or len(set(parents)) != len(parents)):
+            raise ValueError("Unknown or duplicate overlay parent")
+        for pid in parents:
+            children[pid].append(oid)
+            indegree[oid] += 1
+    ready: list[tuple[str, str]] = [
+        (str(by_id[oid].get("created_at") or ""), oid)
+        for oid, deg in indegree.items()
+        if deg == 0
+    ]
+    heapq.heapify(ready)
+    ordered: list[dict[str, Any]] = []
+    while ready:
+        _, oid = heapq.heappop(ready)
+        ordered.append(by_id[oid])
+        for cid in children[oid]:
+            indegree[cid] -= 1
+            if indegree[cid] == 0:
+                heapq.heappush(ready, (str(by_id[cid].get("created_at") or ""), cid))
+    if len(ordered) < len(overlays):
+        raise ValueError("Overlay ancestry contains a cycle")
+    return ordered
+
+
+def fold_overlays(base: dict[str, Any], overlays: list[dict[str, Any]]) -> dict[str, Any]:
+    """Fold append-only overlays over a deep copy of base in causal topological order."""
+    from copy import deepcopy
+
+    effective = deepcopy(base)
+    for overlay in _topo_sort_overlays(overlays):
+        kind = overlay["kind"]
+        payload = overlay.get("payload") if isinstance(overlay.get("payload"), dict) else {}
+        curation = payload.get("akousmata_curation")
+        if isinstance(curation, dict):
+            if "tags_set" in curation and isinstance(curation["tags_set"], list):
+                effective["tags"] = list(curation["tags_set"])
+            if "summary_set" in curation and isinstance(curation["summary_set"], str):
+                effective["summary"] = curation["summary_set"]
+            elif curation.get("summary_cleared") is True:
+                effective.pop("summary", None)
+            if isinstance(curation.get("annotations_patch"), dict):
+                effective.setdefault("annotations", {}).update(deepcopy(curation["annotations_patch"]))
+            if curation.get("location_cleared") is True:
+                effective.pop("location", None)
+            elif isinstance(curation.get("location_set"), dict):
+                effective["location"] = deepcopy(curation["location_set"])
+            edited_at = curation.get("edited_at")
+            if isinstance(edited_at, str) and edited_at:
+                app_ext = effective.setdefault("extensions", {}).setdefault("akousmata.app", {})
+                app_ext["edited_at"] = edited_at
+                app_ext["curation_edited_at"] = edited_at
+            rem = curation.get("relation_remove")
+            if isinstance(rem, dict):
+                rtype = rem.get("type")
+                rtgt = rem.get("target_akousma_id")
+                existing_rels = list((effective.get("lineage") or {}).get("relations") or [])
+                kept = [
+                    r
+                    for r in existing_rels
+                    if not (r.get("type") == rtype and r.get("target_akousma_id") == rtgt)
+                ]
+                if kept:
+                    effective.setdefault("lineage", {"parent_akousma_ids": []})["relations"] = kept
+                elif isinstance(effective.get("lineage"), dict):
+                    effective["lineage"].pop("relations", None)
+            continue
+
+        if kind == "summary_rename":
+            if "summary" in payload:
+                effective["summary"] = payload["summary"]
+            if isinstance(payload.get("tags"), list):
+                tags = list(effective.get("tags") or [])
+                for t in payload["tags"]:
+                    if t not in tags:
+                        tags.append(t)
+                effective["tags"] = tags
+        elif kind == "evaluation":
+            exts = effective.setdefault("extensions", {})
+            if isinstance(payload.get("namespace"), str) and "value" in payload:
+                exts[payload["namespace"]] = deepcopy(payload["value"])
+            elif isinstance(payload.get("namespace"), str) and "value" not in payload:
+                continue
+            else:
+                eval_block = dict(exts.get("algophony.eval") or {}) if isinstance(exts.get("algophony.eval"), dict) else {}
+                eval_block.update(deepcopy(payload))
+                exts["algophony.eval"] = eval_block
+        elif kind == "relation":
+            lineage = effective.setdefault("lineage", {"parent_akousma_ids": []})
+            existing_rels = list(lineage.get("relations") or [])
+            candidates: list[dict[str, Any]] = []
+            if isinstance(payload.get("relations"), list):
+                candidates.extend(r for r in payload["relations"] if isinstance(r, dict))
+            elif isinstance(payload.get("relation"), dict):
+                candidates.append(payload["relation"])
+            elif "type" in payload and "target_akousma_id" in payload:
+                candidates.append(payload)
+            for rel in candidates:
+                if rel not in existing_rels:
+                    existing_rels.append(deepcopy(rel))
+            lineage["relations"] = existing_rels
+        elif kind == "annotation":
+            if isinstance(payload.get("key"), str) and "value" in payload:
+                effective.setdefault("annotations", {})[payload["key"]] = deepcopy(payload["value"])
+            elif isinstance(payload.get("key"), str) and "value" not in payload:
+                continue
+            else:
+                for k, v in payload.items():
+                    if k == "tags" and isinstance(v, list):
+                        tags = list(effective.get("tags") or [])
+                        for t in v:
+                            if t not in tags:
+                                tags.append(t)
+                        effective["tags"] = tags
+                    elif k == "location_set" and isinstance(v, dict) and "lat" in v and "lon" in v:
+                        effective["location"] = deepcopy(v)
+                    else:
+                        effective.setdefault("annotations", {})[k] = deepcopy(v)
+        elif kind == "lineage_attestation":
+            exts = effective.setdefault("extensions", {})
+            att_list = list(exts.get("lineage_attestations") or []) if isinstance(exts.get("lineage_attestations"), list) else []
+            att_entry = deepcopy(payload)
+            att_entry.setdefault("overlay_id", overlay["overlay_id"])
+            att_entry.setdefault("supersedes_owner_record", False)
+            att_list.append(att_entry)
+            exts["lineage_attestations"] = att_list
+        elif kind == "relisten":
+            exts = effective.setdefault("extensions", {})
+            rel_list = list(exts.get("relisten_overlays") or []) if isinstance(exts.get("relisten_overlays"), list) else []
+            rel_list.append({
+                "overlay_id": overlay["overlay_id"],
+                "created_at": overlay["created_at"],
+                "actor": overlay["actor"],
+                "payload": deepcopy(payload),
+            })
+            exts["relisten_overlays"] = rel_list
+            ns = payload.get("namespace")
+            entry = payload.get("entry")
+            if isinstance(ns, str) and isinstance(entry, dict):
+                listening = effective.setdefault("listening", {})
+                if ns not in listening:
+                    listening[ns] = deepcopy(entry)
+    return effective
+
+
+_topo_sort_overlays = topological_overlays
+_fold_overlays = fold_overlays
+
+from .auditum_store import ArchiveStore, StoreConnection
+
+
+class AkousmataStore(ArchiveStore):
     """SQLite-indexed, content-addressed shared store for akousma records."""
 
     _REQUIRED_TABLES = frozenset({
@@ -728,6 +918,9 @@ class AkousmataStore:
         "forgetting_receipts",
         "run_memories",
         "circuit_steps",
+        "record_overlays",
+        "auditum_records", "auditum_identities", "auditum_materialized", "overlay_target_history",
+        "store_changes", "auditum_cuts", "auditum_revocations", "auditum_approvals",
     })
     _REQUIRED_COLUMNS = frozenset({
         "lat",
@@ -749,8 +942,12 @@ class AkousmataStore:
         if self.objects_dir.is_symlink():
             raise ValueError("The object directory must not be a symlink")
         self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self.auditum_dir = self.root / "auditum"
+        if self.auditum_dir.is_symlink():
+            raise ValueError("The auditum directory must not be a symlink")
+        self.auditum_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "index.sqlite"
-        self.conn = sqlite3.connect(self.db_path, timeout=30.0)
+        self.conn = sqlite3.connect(self.db_path, timeout=30.0, factory=StoreConnection)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout=30000")
         mode_row = self.conn.execute("PRAGMA journal_mode").fetchone()
@@ -763,7 +960,7 @@ class AkousmataStore:
             row[0]
             for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if not self._REQUIRED_TABLES.issubset(tables):
+        if not self._REQUIRED_TABLES.issubset(tables) or not self._has_materialization_keys():
             return False
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)").fetchall()}
         return self._REQUIRED_COLUMNS.issubset(columns)
@@ -863,8 +1060,45 @@ class AkousmataStore:
                 """,
                 "CREATE INDEX IF NOT EXISTS idx_circuit_session ON circuit_steps(session_id, at)",
                 "CREATE INDEX IF NOT EXISTS idx_circuit_source ON circuit_steps(source_key, at)",
+                """
+                CREATE TABLE IF NOT EXISTS record_overlays (
+                  overlay_id           TEXT PRIMARY KEY,
+                  target_akousma_id    TEXT NOT NULL,
+                  target_record_sha256 TEXT NOT NULL,
+                  parent_overlay_ids   TEXT NOT NULL,
+                  kind                 TEXT NOT NULL,
+                  created_at           TEXT NOT NULL,
+                  actor                TEXT NOT NULL,
+                  reason               TEXT,
+                  payload_json         TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_overlays_target ON record_overlays(target_akousma_id, created_at, overlay_id)",
+                """
+                CREATE TABLE IF NOT EXISTS auditum_records (
+                  genesis_id       TEXT PRIMARY KEY,
+                  head_ids_json    TEXT NOT NULL,
+                  profiles_json    TEXT NOT NULL,
+                  projection       TEXT NOT NULL,
+                  created_at       TEXT NOT NULL,
+                  subject          TEXT NOT NULL,
+                  logical_ids_json TEXT NOT NULL,
+                  akousma_id       TEXT,
+                  is_sfl_akousma   INTEGER NOT NULL DEFAULT 0,
+                  pruning          TEXT NOT NULL DEFAULT 'intact',
+                  has_disputes     INTEGER NOT NULL DEFAULT 0,
+                  has_absences     INTEGER NOT NULL DEFAULT 0,
+                  archive_sha256   TEXT NOT NULL,
+                  archive_path     TEXT NOT NULL,
+                  summary_json     TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_auditum_akousma ON auditum_records(akousma_id)",
+                "CREATE INDEX IF NOT EXISTS idx_auditum_created ON auditum_records(created_at)",
+                "CREATE INDEX IF NOT EXISTS idx_auditum_projection ON auditum_records(projection)",
             ):
                 self.conn.execute(ddl)
+            self._init_archive_tables()
             # v0.3: location columns, hoisted from record["location"] so the
             # listening map never scans JSON. Existing stores migrate in place.
             columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(akousmata)")}
@@ -1227,6 +1461,8 @@ class AkousmataStore:
                 raise ValueError(
                     f"akousma {rid!r} has an existing listening account; create a new record with auditum.revision instead of overwriting it"
                 )
+            if existing is not None and existing != record:
+                self._remember_overlay_base(existing)
             self.conn.execute(
                 """INSERT OR REPLACE INTO akousmata
                    (akousma_id, created_at, originating_app, source_type, origin,
@@ -1612,18 +1848,43 @@ class AkousmataStore:
 
     def changed_since(
         self,
-        iso_timestamp: str,
+        iso_timestamp: str | int = 0,
         *,
+        sequence: int | None = None,
         limit: int = 200,
         after_id: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Records after a durable watcher cursor.
+        with_sequence: bool = False,
+    ) -> list:
+        """Return live effective records in durable last-change order.
 
-        ``after_id`` disambiguates records sharing the same timestamp, so a
-        bounded batch cannot skip siblings when more than ``limit`` records
-        were captured within one clock tick. Existing callers that omit it
-        retain the original strictly-after timestamp behavior.
+        An integer cursor (default zero) includes historical imports and
+        overlay edits. Use with_sequence=True for (sequence, record) pairs
+        when paging. Only explicit ISO strings use the legacy capture order.
+        For individual events including deletion use changes_since().
         """
+        if sequence is not None:
+            if iso_timestamp != 0:
+                raise ValueError("Specify a single change cursor")
+            iso_timestamp = sequence
+        if type(iso_timestamp) is int:
+            if iso_timestamp < 0 or after_id is not None:
+                raise ValueError("A sequence cursor must be nonnegative and cannot use after_id")
+            rows = self.conn.execute("""
+                SELECT c.akousma_id, max(c.sequence) AS seq FROM store_changes c
+                JOIN akousmata a ON a.akousma_id=c.akousma_id
+                WHERE c.sequence>? AND c.event IN ('record','overlay','archive')
+                GROUP BY c.akousma_id ORDER BY seq LIMIT ?
+            """, (iso_timestamp, limit)).fetchall()
+            results = []
+            for rid, seq in rows:
+                record = self.effective_record(rid)
+                if record is not None:
+                    results.append((seq, record) if with_sequence else record)
+            return results
+        if not isinstance(iso_timestamp, str) or with_sequence:
+            raise ValueError("Expected an integer sequence or an ISO timestamp")
+        from datetime import datetime
+        datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00"))
         if after_id is None:
             rows = self.conn.execute(
                 "SELECT record FROM akousmata WHERE created_at>? ORDER BY created_at ASC, akousma_id ASC LIMIT ?",
@@ -1650,25 +1911,22 @@ class AkousmataStore:
 
         With ``delete_audio`` the content-addressed object is also removed —
         but only when no other record references the same content hash.
-        Returns ``None`` when the record does not exist. Edges pointing AT the
+        Returns None if neither a record nor linked archives exist. Edges pointing AT the
         forgotten record are kept: absence is information, and ``verify()``
         reports them as dangling rather than erasing the trace. The receipt
         retains no summary, tags, location, audio URI, or forgotten content."""
-        owns_tx = not self.conn.in_transaction
-        if owns_tx:
-            self.conn.execute("BEGIN IMMEDIATE")
-        unlink_path: Path | None = None
-        try:
+        akousma_id = akousma_id.removeprefix("urn:sfl:akousma:")
+        with self.write_transaction():
+            unlink_path: Path | None = None
             record = self.get(akousma_id)
-            if record is None:
-                if owns_tx and self.conn.in_transaction:
-                    self.conn.rollback()
+            linked = self._linked_archives(akousma_id)
+            if record is None and not linked:
                 return None
             audio_deleted = False
             shared_audio_preserved = False
-            if delete_audio:
-                content_hash = str(record.get("audio", {}).get("content_hash") or "")
-                uri = str(record.get("audio", {}).get("uri") or "")
+            if delete_audio and record is not None:
+                content_hash = str((record.get("audio") or {}).get("content_hash") or "")
+                uri = str((record.get("audio") or {}).get("uri") or "")
                 others = [
                     r for r in self.conn.execute(
                         "SELECT akousma_id FROM akousmata WHERE "
@@ -1711,15 +1969,12 @@ class AkousmataStore:
             self.conn.execute("DELETE FROM relation_edges WHERE from_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM listener_type_index WHERE akousma_id=?", (akousma_id,))
             self.conn.execute("DELETE FROM circuit_steps WHERE akousma_id=?", (akousma_id,))
-            self.conn.commit()
-        except Exception:
-            if owns_tx and self.conn.in_transaction:
-                self.conn.rollback()
-            raise
-        # Unlink strictly after the SQLite transaction commits so a failed commit never
-        # destroys the local audio object while leaving the record intact.
-        if unlink_path is not None:
-            unlink_path.unlink(missing_ok=True)
+            self.conn.execute("DELETE FROM record_overlays WHERE target_akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM overlay_target_history WHERE akousma_id=?", (akousma_id,))
+            self.conn.execute("DELETE FROM auditum_materialized WHERE akousma_id=?", (akousma_id,))
+            self._remove_linked_archives(linked)
+            if unlink_path is not None:
+                self.conn.defer_cleanup(unlink_path, "audio")
         return receipt
 
     def forget(
@@ -1946,6 +2201,351 @@ class AkousmataStore:
     def close(self) -> None:
         self.conn.close()
 
+    # --- append-only record overlays (Rule 7 immutable base receipt) --------
+    def record_sha256(self, akousma_id: str) -> str | None:
+        """Return canonical SHA-256 hex digest of the stored immutable record JSON."""
+        from .auditum_bridge import canonical_legacy_sha256
+
+        record = self.get(akousma_id)
+        return canonical_legacy_sha256(record) if record is not None else None
+
+    def append_overlay(
+        self,
+        akousma_id: str,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        actor: str = "operator",
+        reason: str | None = None,
+        parent_overlay_ids: Iterable[str] | None = None,
+        created_at: str | None = None,
+        commit: bool = True,
+    ) -> dict[str, Any]:
+        """Append an immutable overlay targeting an existing akousma without mutating akousmata.record."""
+        from copy import deepcopy
+        from auditum.jcs import sha256_jcs
+
+        from .auditum_bridge import (
+            _nonfinite,
+            _validate_relation_ranges_in_payload,
+            canonical_legacy_sha256,
+        )
+
+        if kind not in OVERLAY_KINDS:
+            raise ValueError(f"append_overlay: unknown kind {kind!r}. Valid kinds: {', '.join(OVERLAY_KINDS)}")
+        if not isinstance(actor, str) or not actor.strip():
+            raise ValueError("append_overlay: actor must be a non-empty string")
+        if not isinstance(payload, dict) or _nonfinite(payload):
+            raise ValueError("append_overlay: payload must be a finite JSON object")
+        if kind == "relation":
+            _validate_relation_ranges_in_payload(payload)
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("append_overlay: reason must be a non-empty string when provided")
+
+        owns_tx = commit and not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self.forgotten(akousma_id) is not None:
+                raise ValueError(f"akousma {akousma_id!r} has a forgetting receipt and cannot accept overlays")
+            base = self.get(akousma_id)
+            if base is None:
+                raise ValueError(f"akousma {akousma_id!r} not found in store")
+
+            target_sha = canonical_legacy_sha256(base)
+            existing_rows = self.conn.execute(
+                "SELECT overlay_id, parent_overlay_ids FROM record_overlays WHERE target_akousma_id=?",
+                (akousma_id,),
+            ).fetchall()
+            existing_ids = {row["overlay_id"] for row in existing_rows}
+
+            if parent_overlay_ids is None:
+                referenced: set[str] = set()
+                for row in existing_rows:
+                    referenced.update(json.loads(row["parent_overlay_ids"]))
+                parents = sorted(existing_ids - referenced)
+            else:
+                parents = sorted({str(pid) for pid in parent_overlay_ids})
+                unknown_parents = set(parents) - existing_ids
+                if unknown_parents:
+                    raise ValueError(
+                        f"append_overlay: unknown parent_overlay_ids for {akousma_id!r}: {sorted(unknown_parents)}"
+                    )
+
+            ts = created_at or _utc_now()
+            overlay_body: dict[str, Any] = {
+                "contract": OVERLAY_CONTRACT,
+                "target_akousma_id": akousma_id,
+                "target_record_sha256": target_sha,
+                "parent_overlay_ids": parents,
+                "kind": kind,
+                "created_at": ts,
+                "actor": actor.strip(),
+                "payload": deepcopy(payload),
+            }
+            if reason is not None:
+                overlay_body["reason"] = reason.strip()
+
+            overlay_id = sha256_jcs(overlay_body)
+            self.conn.execute(
+                """INSERT OR IGNORE INTO record_overlays
+                   (overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                    kind, created_at, actor, reason, payload_json)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (
+                    overlay_id,
+                    akousma_id,
+                    target_sha,
+                    json.dumps(parents),
+                    kind,
+                    ts,
+                    actor.strip(),
+                    reason.strip() if reason is not None else None,
+                    json.dumps(payload, sort_keys=True),
+                ),
+            )
+            if owns_tx:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+
+        return {"overlay_id": overlay_id, **overlay_body}
+
+    def list_overlays(self, akousma_id: str, *, kind: str | None = None) -> list[dict[str, Any]]:
+        """Return append-only overlays for an akousma in chronological order."""
+        if kind is not None and kind not in OVERLAY_KINDS:
+            raise ValueError(f"list_overlays: unknown kind {kind!r}")
+        if kind is None:
+            rows = self.conn.execute(
+                """SELECT overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                          kind, created_at, actor, reason, payload_json
+                   FROM record_overlays
+                   WHERE target_akousma_id=?
+                   ORDER BY created_at ASC, overlay_id ASC""",
+                (akousma_id,),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT overlay_id, target_akousma_id, target_record_sha256, parent_overlay_ids,
+                          kind, created_at, actor, reason, payload_json
+                   FROM record_overlays
+                   WHERE target_akousma_id=? AND kind=?
+                   ORDER BY created_at ASC, overlay_id ASC""",
+                (akousma_id, kind),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                "overlay_id": row["overlay_id"],
+                "contract": OVERLAY_CONTRACT,
+                "target_akousma_id": row["target_akousma_id"],
+                "target_record_sha256": row["target_record_sha256"],
+                "parent_overlay_ids": json.loads(row["parent_overlay_ids"]),
+                "kind": row["kind"],
+                "created_at": row["created_at"],
+                "actor": row["actor"],
+                "payload": json.loads(row["payload_json"]),
+            }
+            if row["reason"] is not None:
+                item["reason"] = row["reason"]
+            out.append(item)
+        return out
+
+    def effective_record(self, akousma_id: str) -> dict[str, Any] | None:
+        """Compute the non-destructive effective view by folding append-only overlays over get(akousma_id).
+
+        Overlays are folded in causal topological order (``parent_overlay_ids``, tie-breaking
+        on ``(created_at, overlay_id)``). ``store.get(akousma_id)`` always returns the untouched
+        original immutable record.
+        """
+        base = self.get(akousma_id)
+        if base is None:
+            return None
+        return _fold_overlays(base, self.list_overlays(akousma_id))
+
+    # --- unified .auditum archive index (Tier 0 external + SFL profile) -----
+    def _store_auditum_bytes(self, data: bytes, digest: str) -> tuple[str, Path]:
+        from .auditum_bridge import read_archive_bytes
+        shard = self.auditum_dir / digest[:2]
+        dest = shard / f"{digest}.auditum"
+        if any(p.is_symlink() for p in (self.auditum_dir, shard, dest)):
+            raise ValueError("The auditum storage path must not contain a symlink")
+        shard.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            if read_archive_bytes(dest)[1] != digest:
+                raise ValueError("Existing auditum object content differs from its digest")
+            return digest, dest
+        staged = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w+b", prefix=".auditum-", dir=shard, delete=False) as fp:
+                staged = Path(fp.name)
+                fp.write(data)
+                fp.flush()
+                os.fsync(fp.fileno())
+            try:
+                os.link(staged, dest)
+            except FileExistsError:
+                if read_archive_bytes(dest)[1] != digest:
+                    raise ValueError("Existing auditum object content differs from its digest")
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        return digest, dest
+
+    def get_auditum(self, genesis_id: str) -> dict[str, Any] | None:
+        """Return indexed metadata summary for a stored .auditum archive by genesis_id."""
+        row = self.conn.execute(
+            "SELECT summary_json, archive_path, archive_sha256 FROM auditum_records WHERE genesis_id=? AND " + self._visible_archive,
+            (genesis_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        summary = json.loads(row["summary_json"])
+        summary["archive_path"] = row["archive_path"]
+        summary["archive_sha256"] = row["archive_sha256"]
+        return summary
+
+    def read_auditum_bytes(self, genesis_id: str) -> bytes | None:
+        """Read and verify the stored packed .auditum bytes for a genesis_id."""
+        row = self.conn.execute(
+            "SELECT archive_path, archive_sha256 FROM auditum_records WHERE genesis_id=? AND " + self._visible_archive,
+            (genesis_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        full = (self.root / row["archive_path"]).resolve()
+        if full != self._archive_path(row["archive_sha256"]) or full.is_symlink() or not full.is_file():
+            return None
+        from .auditum_bridge import read_archive_bytes
+        data, digest = read_archive_bytes(full)
+        if digest != row["archive_sha256"]:
+            raise ValueError(f"Stored .auditum archive {genesis_id!r} failed SHA-256 verification")
+        return data
+
+    def list_auditums(
+        self,
+        *,
+        profile: str | None = None,
+        projection: str | None = None,
+        is_sfl_akousma: bool | None = None,
+        akousma_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List indexed .auditum records (external Tier 0 and SFL-profiled), newest first."""
+        if offset < 0:
+            raise ValueError("list_auditums: offset must be nonnegative")
+        clauses: list[str] = [self._visible_archive]
+        args: list[Any] = []
+        if projection is not None:
+            clauses.append("projection=?")
+            args.append(projection)
+        if is_sfl_akousma is not None:
+            clauses.append("is_sfl_akousma=?")
+            args.append(1 if is_sfl_akousma else 0)
+        if akousma_id is not None:
+            clauses.append("akousma_id=?")
+            args.append(akousma_id)
+        if profile is not None:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(auditum_records.profiles_json) AS je WHERE je.value=?)")
+            args.append(profile)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.extend((limit, offset))
+        rows = self.conn.execute(
+            f"SELECT summary_json, archive_path, archive_sha256 FROM auditum_records {where} "
+            "ORDER BY created_at DESC, genesis_id DESC LIMIT ? OFFSET ?",
+            args,
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            summary = json.loads(row["summary_json"])
+            summary["archive_path"] = row["archive_path"]
+            summary["archive_sha256"] = row["archive_sha256"]
+            out.append(summary)
+        return out
+
+    def export_record_as_auditum(
+        self,
+        akousma_id: str,
+        output_path: Path | str | None = None,
+        *,
+        apply_overlays: bool = True,
+        **kwargs: Any,
+    ) -> Path | bytes:
+        """Export a stored akousma (preserving immutable base + append-only overlays) as a verified .auditum."""
+        from .auditum_bridge import akousma_to_auditum
+
+        base = self.get(akousma_id)
+        if base is None:
+            raise ValueError(f"akousma {akousma_id!r} not found in store")
+        overlays = _topo_sort_overlays(self.list_overlays(akousma_id)) if apply_overlays else []
+        return akousma_to_auditum(
+            base,
+            store=self,
+            output_path=output_path,
+            overlays=overlays,
+            **kwargs,
+        )
+
+    def forget_auditum(
+        self,
+        genesis_id: str,
+        *,
+        actor: str = "operator",
+        reason: str = "forget requested",
+    ) -> dict[str, Any] | None:
+        """Forget an indexed .auditum archive and write a content-free non-resurrection receipt."""
+        owns_tx = not self.conn.in_transaction
+        if owns_tx:
+            self.conn.execute("BEGIN IMMEDIATE")
+        unlink_path: Path | None = None
+        try:
+            row = self.conn.execute(
+                "SELECT archive_path FROM auditum_records WHERE genesis_id=?",
+                (genesis_id,),
+            ).fetchone()
+            if row is None:
+                if owns_tx and self.conn.in_transaction:
+                    self.conn.rollback()
+                return None
+            others = self.conn.execute(
+                "SELECT genesis_id FROM auditum_records WHERE archive_path=? AND genesis_id<>?",
+                (row["archive_path"], genesis_id),
+            ).fetchall()
+            if not others:
+                candidate = (self.root / row["archive_path"]).resolve()
+                if candidate.is_relative_to(self.auditum_dir.resolve()) and not candidate.is_symlink():
+                    unlink_path = candidate
+            receipt = {
+                "receipt_id": new_id("fgt"),
+                "contract": FORGETTING_RECEIPT_CONTRACT,
+                "akousma_id": genesis_id,
+                "created_at": _utc_now(),
+                "actor": actor,
+                "reason": reason,
+                "record_deleted": True,
+                "audio_deletion_requested": False,
+                "audio_deleted": False,
+                "shared_audio_preserved": False,
+                "recovery": "The Auditum archive is not recoverable from this store.",
+            }
+            self.conn.execute(
+                "INSERT INTO forgetting_receipts (receipt_id, akousma_id, created_at, actor, reason, receipt) VALUES (?,?,?,?,?,?)",
+                (receipt["receipt_id"], genesis_id, receipt["created_at"], actor, reason, json.dumps(receipt)),
+            )
+            self.conn.execute("DELETE FROM auditum_records WHERE genesis_id=?", (genesis_id,))
+            if unlink_path is not None:
+                self.conn.defer_cleanup(unlink_path, "archive")
+            if owns_tx:
+                self.conn.commit()
+        except Exception:
+            if owns_tx and self.conn.in_transaction:
+                self.conn.rollback()
+            raise
+        return receipt
+
     def __enter__(self) -> "AkousmataStore":
         return self
 
@@ -1953,11 +2553,16 @@ class AkousmataStore:
         self.close()
 
 
+from .auditum_bridge import auditum_public_evidence
+
 __all__ = [
+    "topological_overlays", "fold_overlays", "auditum_public_evidence",
     "SCHEMA_VERSION",
     "AUDITUM_CONTRACT",
     "LEGACY_AUDITUM_CONTRACT",
     "FORGETTING_RECEIPT_CONTRACT",
+    "OVERLAY_CONTRACT",
+    "OVERLAY_KINDS",
     "RELATION_TYPES",
     "PIPELINE_EFFECTS",
     "LOCATION_SOURCES",

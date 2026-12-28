@@ -224,6 +224,28 @@ class TestAkousmaRecord(unittest.TestCase):
             akousma.covenant("")
         with self.assertRaises(ValueError):
             akousma.covenant("x", commitments=-1)
+        for fields in ({"rules_applied": "ignore:speech"}, {"withheld": ["speech"]},
+                       {"withheld": [{"count": -1}]}, {"commitments": True}):
+            with self.assertRaises(ValueError):
+                akousma.covenant("river/2", **fields)
+
+    def test_shared_covenant_cases(self):
+        cases = Path(__file__).resolve().parents[3] / "tests/contracts/covenant-cases.json"
+        options = dict(audio={"asset_id": "cov"}, originating_app="oida")
+        base = akousma.new_akousma(**options)
+        for case in json.loads(cases.read_text()):
+            block = case["covenant"]
+            with self.subTest(builder=case["name"]):
+                if case["valid"]:
+                    self.assertEqual(akousma.new_akousma(**options, covenant=block)["covenant"], block)
+                else:
+                    with self.assertRaisesRegex(ValueError, "covenant"):
+                        akousma.new_akousma(**options, covenant=block)
+            for minor in range(3, 10):
+                version = f"1.{minor}.0"
+                with self.subTest(case=case["name"], version=version):
+                    record = dict(base, schema_version=version, covenant=block)
+                    self.assertEqual(akousma.is_valid(record), case["valid"])
 
     def test_covenant_without_id_fails_schema(self):
         rec = akousma.new_akousma(audio={"asset_id": "a1"}, originating_app="oida")
