@@ -464,7 +464,8 @@ def _restore_inline_audio(record, entries):
             raise ValueError("Invalid inline audio binding")
 
 
-_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted"})
+_PRIVATE_SCOPE_VALUES = frozenset({"private", "owner_local", "restricted", "incognito"})
+_PRIVATE_SCOPE_FIELDS = ("privacy", "visibility", "disclosure", "audience", "scope")
 _PRIVATE_ACCOUNT_KEYS = frozenset({
     "notes", "note", "place", "listener_id", "actor", "attributed_to",
     "summary", "subject", "heard_at", "listener_name",
@@ -509,7 +510,7 @@ def _safe_nonneg_float(
 def _is_private_or_restricted_scope(obj: Any) -> bool:
     if not isinstance(obj, dict):
         return False
-    for key in ("privacy", "visibility", "disclosure", "audience"):
+    for key in _PRIVATE_SCOPE_FIELDS:
         val = obj.get(key)
         if isinstance(val, str) and val.strip().lower() in _PRIVATE_SCOPE_VALUES:
             return True
@@ -619,9 +620,11 @@ def _extract_private_entries(
             private_listening_ns = (
                 path == ["listening"] and _is_private_namespace(k, v)
             )
+            private_scoped_dict = isinstance(v, dict) and _is_private_or_restricted_scope(v)
             sensitive = (
                 k in _PRIVATE_FIELD_NAMES or k in _LOCATION_FIELD_NAMES
                 or private_listening_ns
+                or private_scoped_dict
                 or (private_account and k in _PRIVATE_ACCOUNT_KEYS)
                 or (k == "note" and path and path[-1] == "covenant")
                 or (k == "value" and any(obj.get(key) in _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES
@@ -655,19 +658,39 @@ def _extract_private_entries(
                         )
                     )
             return out_list
-        return [
-            _extract_private_entries(
-                item, [*path, str(i)], extracted, private_account, private_namespaces
-            )
-            for i, item in enumerate(obj)
-        ]
+        out_items: list[Any] = []
+        for i, item in enumerate(obj):
+            if isinstance(item, dict) and _is_private_or_restricted_scope(item):
+                extracted.append({"path": [*path, str(i)], "value": deepcopy(item)})
+                out_items.append({})
+            else:
+                out_items.append(
+                    _extract_private_entries(
+                        item, [*path, str(i)], extracted, private_account, private_namespaces
+                    )
+                )
+        return out_items
     return deepcopy(obj)
 
 
 def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]) -> None:
     allowed_leaf_keys = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | _PRIVATE_ACCOUNT_KEYS
     split_value_labels = _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES
-    private_root = _is_private_record_root(root) or blocks_untyped_prose(retained_covenant(root))
+    protected_root_keys = frozenset({
+        "akousma_id", "schema_version", "created_at", "provenance", "audio", "lineage", "covenant",
+    })
+    private_root = (
+        _is_private_record_root(root)
+        or blocks_untyped_prose(retained_covenant(root))
+        or any(
+            isinstance(item, dict)
+            and isinstance(item.get("path"), list)
+            and item["path"][:2] == ["extensions", "akousmata.app"]
+            and isinstance(item.get("value"), dict)
+            and _is_private_or_restricted_scope(item["value"])
+            for item in entries
+        )
+    )
     for item in entries:
         path = item.get("path")
         val = item.get("value")
@@ -690,11 +713,17 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             and path[2].isdecimal()
             and isinstance(val, dict)
         )
-        is_split_value = path[-1] == "value" and not private_listening_path
+        private_scoped_dict_path = (
+            isinstance(val, dict)
+            and _is_private_or_restricted_scope(val)
+            and path[0] not in protected_root_keys
+        )
+        is_split_value = path[-1] == "value" and not private_listening_path and not private_scoped_dict_path
         if (
             path[-1] not in allowed_leaf_keys
             and not private_listening_path
             and not private_auditum_listening_path
+            and not private_scoped_dict_path
             and not is_split_value
         ):
             raise ValueError("Invalid private disclosure path")
@@ -708,7 +737,7 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
                         break
                     cur[seg] = {}
                 cur = cur[seg]
-            elif isinstance(cur, list) and seg.isdigit() and int(seg) < len(cur):
+            elif isinstance(cur, list) and seg.isdecimal() and int(seg) < len(cur):
                 cur = cur[int(seg)]
             else:
                 ok = False
@@ -722,11 +751,21 @@ def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]
             cur["value"] = deepcopy(val)
             continue
         if ok:
-            if private_auditum_listening_path and isinstance(cur, list):
-                idx = int(path[-1])
-                if idx < len(cur) and cur[idx] == {}:
-                    cur[idx] = deepcopy(val)
+            if isinstance(cur, list):
+                if (private_auditum_listening_path or private_scoped_dict_path) and path[-1].isdecimal():
+                    idx = int(path[-1])
+                    if idx < len(cur) and cur[idx] == {}:
+                        cur[idx] = deepcopy(val)
+                else:
+                    raise ValueError("Invalid private disclosure path")
             elif isinstance(cur, dict):
+                if (
+                    private_scoped_dict_path
+                    and path[-1] not in allowed_leaf_keys
+                    and not private_listening_path
+                    and path[-1] in cur
+                ):
+                    raise ValueError("Invalid private disclosure path")
                 cur[path[-1]] = deepcopy(val)
 
 
@@ -2138,8 +2177,34 @@ def akousma_to_auditum(
                 ns: _legacy_listener_for_namespace(ns, clean_listening.get(ns), total_ns=len(all_legacy_ns))
                 for ns in all_legacy_ns
             }
-            non_human_ns = [ns for ns in all_legacy_ns if legacy_listeners[ns]["type"] != "human"]
-            attach_unscoped_to_ns = non_human_ns[0] if len(non_human_ns) == 1 else None
+            attach_unscoped_to_ns = None
+            if len(all_legacy_ns) == 1:
+                only_ns = all_legacy_ns[0]
+                if (
+                    legacy_listeners[only_ns]["type"] == "model"
+                    and only_ns == originating_app
+                    and not json_refs_by_ns.get(only_ns)
+                    and not std_refs_by_ns.get(only_ns)
+                ):
+                    ns_entry = clean_listening.get(only_ns)
+                    ns_payload = (
+                        ns_entry.get("payload")
+                        if isinstance(ns_entry, dict) and isinstance(ns_entry.get("payload"), dict)
+                        else (ns_entry if isinstance(ns_entry, dict) else {})
+                    )
+                    ns_apparatus = ns_payload.get("apparatus") if isinstance(ns_payload.get("apparatus"), dict) else {}
+                    ns_model = ns_apparatus.get("model_id") or ns_payload.get("model_id")
+                    contradicts_model = (
+                        isinstance(ns_model, str)
+                        and bool(ns_model.strip())
+                        and any(
+                            isinstance((ref.get("embedding_space") or {}).get("model"), str)
+                            and ref["embedding_space"]["model"].strip().lower() != ns_model.strip().lower()
+                            for ref in unscoped_std_refs
+                        )
+                    )
+                    if not contradicts_model:
+                        attach_unscoped_to_ns = only_ns
 
             for ns in all_legacy_ns:
                 listener = legacy_listeners[ns]

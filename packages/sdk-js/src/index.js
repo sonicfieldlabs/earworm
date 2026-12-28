@@ -177,4 +177,3 @@ export {
   validateAuditumAkousmaProfile,
   akousmaToAuditumLayers
 } from "./auditum-profile.js";
-

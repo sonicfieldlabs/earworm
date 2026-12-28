@@ -993,3 +993,155 @@ def test_split_key_value_private_entry_roundtrip_and_path_guard(tmp_path: Path) 
             target_root,
             [{"path": ["extensions", "public", "value"], "value": "injected"}],
         )
+
+
+def test_nested_private_metadata_isolated_across_redacted_and_absent_exports(tmp_path: Path) -> None:
+    """Private-scoped dicts anywhere under extensions, listening, or lists (including
+    extensions.journal.visibility='private' and listening.test.payload.nested.privacy='owner_local')
+    isolate cleanly on redacted/absent exports and restore losslessly on full export."""
+    from akousma import auditum_bridge as bridge
+
+    rec = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "asset_nested_priv", "content_hash": "f" * 64, "duration_seconds": 1.0},
+        listening={
+            "test": {
+                "summary": "Public listening summary",
+                "payload": {
+                    "public_score": 0.91,
+                    "nested": {
+                        "privacy": "owner_local",
+                        "notes": "SECRET_NESTED_OWNER_LOCAL_NOTES",
+                    },
+                },
+            }
+        },
+        extensions={
+            "journal": {
+                "visibility": "private",
+                "note": "SECRET_JOURNAL_PRIVATE_NOTE",
+                "listener_id": "SECRET_JOURNAL_LISTENER_ID",
+            },
+            "timeline": [
+                {"label": "public-item"},
+                {"scope": "restricted", "note": "SECRET_LIST_RESTRICTED_NOTE"},
+            ],
+        },
+    )
+
+    full_out = tmp_path / "nested-priv-full.auditum"
+    akousma_to_auditum(rec, output_path=full_out, target_projection="full", include_audio=False)
+    restored = auditum_to_akousma(full_out, verify_legacy_digest=True)
+    assert restored == rec
+    assert canonical_legacy_sha256(restored) == canonical_legacy_sha256(rec)
+
+    for proj in ("redacted", "absent"):
+        out = tmp_path / f"nested-priv-{proj}.auditum"
+        akousma_to_auditum(
+            rec,
+            output_path=out,
+            target_projection=proj,
+            include_audio=False,
+            local_only=False,
+        )
+        assert auditum.verify(out).ok
+        container = auditum.load_container(out)
+        blob = container.manifest_raw + b"".join(container.payloads.values())
+        for secret in (
+            b"SECRET_NESTED_OWNER_LOCAL_NOTES",
+            b"SECRET_JOURNAL_PRIVATE_NOTE",
+            b"SECRET_JOURNAL_LISTENER_ID",
+            b"SECRET_LIST_RESTRICTED_NOTE",
+        ):
+            assert secret not in blob, (proj, secret)
+        layers, _ = bridge._extract_layers_and_disclosures(container)
+        genesis = layers[container.manifest["genesis_id"]]
+        profile = genesis["ext"][bridge.AUDITUM_AKOUSMA_PROFILE_ID]
+        assert "journal" not in (profile.get("extensions") or {})
+        assert "nested" not in ((profile.get("listening") or {}).get("test", {}).get("payload") or {})
+        assert (profile.get("listening") or {})["test"]["payload"]["public_score"] == 0.91
+
+    # Forged non-private dict path or overwriting an existing public entry is rejected.
+    with pytest.raises(ValueError, match="Invalid private disclosure path"):
+        bridge._restore_private_entries(
+            {"extensions": {}},
+            [{"path": ["extensions", "injected"], "value": {"visibility": "public", "note": "bad"}}],
+        )
+    with pytest.raises(ValueError, match="Invalid private disclosure path"):
+        bridge._restore_private_entries(
+            {"extensions": {"existing": {"label": "public"}}},
+            [{"path": ["extensions", "existing"], "value": {"visibility": "private", "note": "overwrite"}}],
+        )
+
+
+def test_legacy_fallback_unscoped_embeddings_never_attach_to_sensor_or_other_model(tmp_path: Path) -> None:
+    """App-level unscoped embeddings never attach to a sensor listener or to a distinct named
+    model namespace (like birdnet); they emit a dedicated model observation layer instead."""
+    from akousma import auditum_bridge as bridge
+
+    space_clap = {**_CLAP_SPACE, "model": "laion/clap-unscoped"}
+    space_bird = {**_CLAP_SPACE, "model": "birdnet/v2.4"}
+
+    # Case 1: sensor.field + app-level CLAP embedding
+    rec_sensor = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "asset_sensor_unscoped", "content_hash": "a" * 64, "duration_seconds": 2.0},
+        listening={
+            "sensor.field": {
+                "summary": "Hydrophone RMS meter",
+                "payload": {"listener_type": "sensor", "rms_db": -22.5},
+            }
+        },
+        extensions={
+            "akousmata.app": {
+                "embedding": {"space": space_clap, "vector": [1.0, 0.0, 0.0, 0.0]},
+            }
+        },
+    )
+    out_sensor = tmp_path / "sensor-unscoped.auditum"
+    akousma_to_auditum(rec_sensor, output_path=out_sensor, target_projection="full", include_audio=False)
+    layers_s, _ = bridge._extract_layers_and_disclosures(auditum.load_container(out_sensor))
+    obs_s = {l["listener"]["id"]: l for l in layers_s.values() if l.get("kind") == "observation"}
+    assert set(obs_s) == {"sensor.field", "oida"}
+    assert obs_s["sensor.field"]["listener"]["type"] == "sensor"
+    assert not [r for r in obs_s["sensor.field"].get("feature_refs", []) if r.get("kind") == "embedding"]
+    assert obs_s["oida"]["listener"]["type"] == "model"
+    oida_emb = [r for r in obs_s["oida"].get("feature_refs", []) if r.get("kind") == "embedding"]
+    assert len(oida_emb) == 1 and oida_emb[0]["embedding_space"]["model"] == "laion/clap-unscoped"
+
+    # Case 2: human + birdnet (with BirdNET embedding) + unscoped CLAP embedding
+    rec_plural = new_akousma(
+        originating_app="oida",
+        origin="file",
+        audio={"asset_id": "asset_bird_unscoped", "content_hash": "b" * 64, "duration_seconds": 2.0},
+        listening={
+            "human.note": {
+                "summary": "Human heard warbler",
+                "payload": {"heard": True},
+            },
+            "birdnet": {
+                "summary": "BirdNET pass",
+                "payload": {
+                    "embedding": {"space": space_bird, "vector": [0.0, 1.0, 0.0, 0.0]},
+                },
+            },
+        },
+        extensions={
+            "akousmata.app": {
+                "embedding": {"space": space_clap, "vector": [1.0, 0.0, 0.0, 0.0]},
+            }
+        },
+    )
+    out_plural = tmp_path / "bird-unscoped.auditum"
+    akousma_to_auditum(rec_plural, output_path=out_plural, target_projection="full", include_audio=False)
+    layers_p, _ = bridge._extract_layers_and_disclosures(auditum.load_container(out_plural))
+    obs_p = {l["listener"]["id"]: l for l in layers_p.values() if l.get("kind") == "observation"}
+    assert set(obs_p) == {"human.note", "birdnet", "oida"}
+    assert obs_p["human.note"]["listener"]["type"] == "human"
+    assert not [r for r in obs_p["human.note"].get("feature_refs", []) if r.get("kind") == "embedding"]
+    bird_embs = [r for r in obs_p["birdnet"].get("feature_refs", []) if r.get("kind") == "embedding"]
+    assert len(bird_embs) == 1 and bird_embs[0]["embedding_space"]["model"] == "birdnet/v2.4"
+    clap_embs = [r for r in obs_p["oida"].get("feature_refs", []) if r.get("kind") == "embedding"]
+    assert len(clap_embs) == 1 and clap_embs[0]["embedding_space"]["model"] == "laion/clap-unscoped"
