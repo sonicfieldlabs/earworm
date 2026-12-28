@@ -5,9 +5,9 @@
       "distribution": "auditum",
       "version": "0.1.0",
       "wheel": "vendor/auditum-0.1.0-py3-none-any.whl",
-      "sha256": "d8129a29fe0565a571bd6142521ddcb14c0d61ecbf5aa4ee672f24c42f79977b",
+      "sha256": "7d5a4271f9d8e8ebc0e4c3f8d7b13b2870c061a59d9dedf6286a79ae56f8a9dc",
       "source_repository": "auditum-record",
-      "base_commit": "807ae1771275332544679a624e3d7f0d880eb8c7",
+      "base_commit": "eadf723e075d6df62bfa4784611f69b7addff7ce",
       "build_state": "Built from committed auditum-record main at base_commit (clean worktree) with SOURCE_DATE_EPOCH=1796947200. Unpublished.",
       "published": false
     }

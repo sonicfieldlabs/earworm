@@ -45,7 +45,8 @@ under `vendor/` and adds:
 
 ```sh
 cd packages/py-akousma
-pip install -e .
+shasum -a 256 -c vendor/SHA256SUMS
+python3 -m pip install --find-links vendor -e .
 ```
 
 ## Use

@@ -39,7 +39,8 @@ from .retained_policy import blocks_untyped_prose, retained_covenant
 AUDITUM_AKOUSMA_PROFILE_ID = "org.sonicfieldlabs.akousma/1"
 AUDITUM_CORE_PROFILE_ID = "auditum.core/1"
 AUDITUM_GOVERNANCE_PROFILE_ID = "auditum.governance/1"
-LEGACY_CANONICALIZATION = "python-json-sort-keys"
+LEGACY_CANONICALIZATION = "rfc8785-jcs"
+HISTORICAL_CANONICALIZATION = "python-json-sort-keys"
 FEATURE_OFFLOAD_THRESHOLD_BYTES = 16 * 1024
 
 _PROFILE_SCHEMA_PATH = Path(__file__).with_name("auditum-akousma-profile.schema.json")
@@ -63,6 +64,14 @@ _PRIVATE_FIELD_NAMES = frozenset({
     "_private_notes",
     "private_profile",
     "human_profile",
+    "human_akousma_id",
+    "owner_listener_id",
+    "withheld_transcript",
+    "transcript",
+    "transcription",
+    "transcript_text",
+    "transcript_withheld",
+    "covenant_prose",
 })
 
 _FEATURE_OFFLOAD_KEYS = frozenset({
@@ -89,7 +98,6 @@ _COVENANT_SAFE_KEYS = frozenset({
     "rules_applied",
     "withheld",
     "commitments",
-    "note",
 })
 
 _KNOWN_RECORD_KEYS = frozenset({
@@ -165,6 +173,11 @@ def _nonfinite(value: Any) -> bool:
 
 
 def canonical_legacy_sha256(record: dict[str, Any]) -> str:
+    """Portable source identity used in newly written profiles and overlays."""
+    return sha256_jcs_hex(record)
+
+
+def _historical_sha256(record: dict[str, Any]) -> str:
     """Compute pre-JCS canonical SHA-256 of an akousma dict (python-json-sort-keys)."""
     raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -262,26 +275,48 @@ def _extract_private_entries(
     obj: Any,
     path: list[str],
     extracted: list[dict[str, Any]],
+    private_account: bool = False,
 ) -> Any:
     """Recursively strip private keys (e.g. _private_answers) into an isolated list."""
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
-            if k in _PRIVATE_FIELD_NAMES:
-                extracted.append({"path": [*path, k], "value": deepcopy(v)})
+            here = [*path, k]
+            sensitive = (
+                k in _PRIVATE_FIELD_NAMES or k in _LOCATION_FIELD_NAMES
+                or (private_account and k in {
+                    "notes", "note", "place", "listener_id", "actor", "attributed_to",
+                    "summary", "subject", "heard_at", "listener_name",
+                })
+                or (k == "note" and path and path[-1] == "covenant")
+                or (k == "value" and any(obj.get(key) in _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES
+                    for key in ("key", "namespace") if isinstance(obj.get(key), str)))
+            )
+            if k == "covenant":
+                if isinstance(v, dict):
+                    safe = {key: val for key, val in v.items() if key in _COVENANT_SAFE_KEYS or key == "note"}
+                    cleaned[k] = _extract_private_entries(safe, here, extracted, private_account)
+                continue
+            if sensitive:
+                extracted.append({"path": here, "value": deepcopy(v)})
             else:
-                cleaned[k] = _extract_private_entries(v, [*path, k], extracted)
+                cleaned[k] = _extract_private_entries(v, here, extracted, private_account)
         return cleaned
     if isinstance(obj, list):
-        return [_extract_private_entries(item, [*path, str(i)], extracted) for i, item in enumerate(obj)]
+        return [_extract_private_entries(item, [*path, str(i)], extracted, private_account)
+                for i, item in enumerate(obj)]
     return deepcopy(obj)
 
 
 def _restore_private_entries(root: dict[str, Any], entries: list[dict[str, Any]]) -> None:
     for item in entries:
         path = item.get("path")
-        if not isinstance(path, list) or not path:
-            continue
+        if (not isinstance(path, list) or not path or not all(isinstance(k, str) for k in path)
+                or path[-1] not in _PRIVATE_FIELD_NAMES | _LOCATION_FIELD_NAMES | {
+                    "value", "note", "notes", "place", "actor", "attributed_to", "listener_id",
+                    "summary", "subject", "heard_at", "listener_name",
+                }):
+            raise ValueError("Invalid private disclosure path")
         cur: Any = root
         ok = True
         for seg in path[:-1]:
@@ -366,8 +401,10 @@ def _restore_offloaded_features(
     for item in offloaded_records:
         fpath = item.get("path")
         jpath = item.get("json_path")
-        if not isinstance(fpath, str) or not isinstance(jpath, list) or not jpath:
-            continue
+        if (not isinstance(fpath, str) or not _FEATURE_PATH_RE.fullmatch(fpath)
+                or not isinstance(jpath, list) or not jpath or jpath[0] not in ("listening", "extensions")
+                or not all(isinstance(key, str) for key in jpath)):
+            raise ValueError("Invalid offloaded feature path")
         raw = payloads.get(fpath)
         if raw is None:
             continue
@@ -403,7 +440,11 @@ def _extract_observation_tiers(record: dict[str, Any], namespace: str | None) ->
         payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else entry
         events: list[dict[str, Any]] = []
         claims = payload.get("listening_claims") if isinstance(payload, dict) else None
-        if isinstance(claims, dict):
+        hearing = payload.get("hearing_evidence") or {}
+        denied = payload.get("heard") is False or (
+            isinstance(hearing, dict) and (hearing.get("confirmed") is False
+            or hearing.get("kind") == "hearing_not_attested"))
+        if isinstance(claims, dict) and not denied:
             for cat, basis in _CLAIM_BASIS_MAP.items():
                 items = claims.get(cat)
                 if not isinstance(items, list):
@@ -420,7 +461,7 @@ def _extract_observation_tiers(record: dict[str, Any], namespace: str | None) ->
                         events.append(ev)
                     elif isinstance(claim, str) and claim.strip():
                         events.append({"label": claim.strip()[:1024], "basis": basis})
-        if not events:
+        if not events and not denied and isinstance(hearing, dict) and hearing.get("confirmed") is True:
             summary = entry.get("summary")
             if isinstance(summary, str) and summary.strip():
                 events.append({"label": summary.strip()[:1024], "basis": "observed"})
@@ -491,7 +532,7 @@ def _split_overlay_sensitive_fields(
             return [_walk(item, [*path, str(i)]) for i, item in enumerate(obj)]
         return deepcopy(obj)
 
-    sanitized = _walk(payload, [])
+    sanitized = _extract_private_entries(_walk(payload, []), [], private_entries)
     return (sanitized if isinstance(sanitized, dict) else {}), location_entries, private_entries
 
 
@@ -575,6 +616,7 @@ def _build_overlay_annotation_layer(
     ext_overlay: dict[str, Any] = {
         "overlay_id": overlay["overlay_id"],
         "overlay_kind": kind,
+        "original_created_at": overlay["created_at"],
         "target_akousma_id": overlay["target_akousma_id"],
         "target_record_sha256": overlay["target_record_sha256"],
         "parent_overlay_ids": list(overlay.get("parent_overlay_ids") or []),
@@ -635,6 +677,8 @@ def akousma_to_auditum(
     media_release_authority: str | None = None,
     media_release_basis: str | None = None,
     strip_audiences: list[str] | None = None,
+    export_context: dict[str, Any] | None = None,
+    local_only: bool = True,
     authority: str | None = None,
     overlays: list[dict[str, Any]] | None = None,
     include_markdown: bool = True,
@@ -651,7 +695,13 @@ def akousma_to_auditum(
     if target_projection not in ("full", "thin", "redacted", "absent"):
         raise ValueError(f"akousma_to_auditum: invalid target_projection {target_projection!r}")
 
-    legacy_sha256 = canonical_legacy_sha256(record)
+    original = record
+    legacy_sha256 = canonical_legacy_sha256(original)
+    private_entries: list[dict[str, Any]] = []
+    app = (record.get("extensions") or {}).get("akousmata.app") or {}
+    private_account = isinstance(app, dict) and (app.get("human_record") or {}).get("privacy") == "private"
+    record = _extract_private_entries({k: v for k, v in record.items() if k != "location"},
+                                      [], private_entries, private_account)
     created_at = _normalize_rfc3339(record.get("created_at"))
     prov = record.get("provenance") if isinstance(record.get("provenance"), dict) else {}
     originating_app = str(prov.get("originating_app") or "earworm")
@@ -690,21 +740,12 @@ def akousma_to_auditum(
             "target_field": target_field,
         })
 
-    if isinstance(record.get("location"), dict):
-        _add_disclosure("owner_local", "location", "location", {"location": deepcopy(record["location"])})
-
-    # Extract private keys (_private_answers, private_note, etc.) from listening/annotations/extensions/top-level
-    private_entries: list[dict[str, Any]] = []
-    clean_listening = _extract_private_entries(record.get("listening") or {}, ["listening"], private_entries)
-    clean_annotations = _extract_private_entries(record.get("annotations") or {}, ["annotations"], private_entries)
-    clean_extensions = _extract_private_entries(record.get("extensions") or {}, ["extensions"], private_entries)
-    extra_top: dict[str, Any] = {}
-    for k, v in record.items():
-        if k not in _KNOWN_RECORD_KEYS:
-            if k in _PRIVATE_FIELD_NAMES:
-                private_entries.append({"path": [k], "value": deepcopy(v)})
-            else:
-                extra_top[k] = _extract_private_entries(v, [k], private_entries)
+    if isinstance(original.get("location"), dict):
+        _add_disclosure("owner_local", "location", "location", {"location": deepcopy(original["location"])})
+    clean_listening = record.get("listening") or {}
+    clean_annotations = record.get("annotations") or {}
+    clean_extensions = record.get("extensions") or {}
+    extra_top = {k: v for k, v in record.items() if k not in _KNOWN_RECORD_KEYS}
 
     if private_entries:
         _add_disclosure(
@@ -745,17 +786,17 @@ def akousma_to_auditum(
         audio_ext = _audio_ext_from_uri(audio.get("uri"))
         audio_mime = _MIME_BY_EXT.get(audio_ext, "application/octet-stream")
         audio_meta = {"asset_id": str(audio["asset_id"]), "media_ref_id": "m0", "ext": audio_ext}
-        for key in ("type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id"):
+        for key in ("type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id", "media"):
             if key in audio and audio[key] is not None:
                 audio_meta[key] = deepcopy(audio[key])
         if isinstance(audio.get("uri"), str) and audio["uri"]:
             _add_disclosure("owner_local", "other", "audio.uri", {"audio_uri": audio["uri"]})
 
         resolved_bytes: bytes | None = None
-        if store is not None and isinstance(audio.get("uri"), str) and audio["uri"].startswith("akousmata://objects/"):
+        if include_audio and media_status not in {"ephemeral_local", "withheld", "absent"} and target_projection != "absent" and store is not None and isinstance(audio.get("uri"), str) and audio["uri"].startswith("akousmata://objects/"):
             resolved_path = store.resolve_uri(audio["uri"], content_hash=audio.get("content_hash"))
             if resolved_path is not None and resolved_path.is_file():
-                resolved_bytes = resolved_path.read_bytes()
+                resolved_bytes = read_archive_bytes(resolved_path)[0]
 
         declared_sha = _clean_sha256(audio.get("content_hash"))
         if resolved_bytes is not None:
@@ -848,6 +889,9 @@ def akousma_to_auditum(
         "extensions": clean_extensions,
         "legacy_source_sha256": legacy_sha256,
     }
+    for key in ("listening", "tags", "annotations", "extensions"):
+        if key not in record:
+            profile_payload.pop(key, None)
     if isinstance(record.get("session_id"), str) and record["session_id"]:
         profile_payload["session_id"] = record["session_id"]
     if isinstance(record.get("record_kind"), str) and record["record_kind"]:
@@ -912,29 +956,8 @@ def akousma_to_auditum(
         )
         for ov in ordered_overlays
     ]
-    all_planned_disclosures = [
-        *disclosures_to_write,
-        *(disc for _, (_, ov_discs, _) in prepared_overlays for disc in ov_discs),
-    ]
-
-    # Determine whether disclosures (genesis or overlay) must be stripped for target_projection
-    effective_strip_audiences = set(strip_audiences or [])
-    if target_projection in ("redacted", "absent") and not effective_strip_audiences:
-        effective_strip_audiences.add("owner_local")
-    should_strip_disclosures = bool(
-        all_planned_disclosures
-        and (
-            target_projection == "absent"
-            or any(d["audience"] in effective_strip_audiences for d in all_planned_disclosures)
-        )
-    )
-
-    # Initial projection while assembling the full DAG before any projection_receipt step
-    initial_projection = (
-        "thin"
-        if target_projection == "thin"
-        else ("absent" if (target_projection == "absent" and not all_planned_disclosures and not media_files) else "full")
-    )
+    nonlocal_export = target_projection != "full" or not local_only or export_context is not None or bool(strip_audiences)
+    initial_projection = "thin" if target_projection == "thin" else "full"
 
     with tempfile.TemporaryDirectory(prefix="akousma-auditum-") as tmp_str:
         work_dir = Path(tmp_str) / "record.auditum.d"
@@ -964,12 +987,12 @@ def akousma_to_auditum(
         gen_obj["legacy_digests"] = [
             {
                 "alg": "sha256",
-                "digest": legacy_sha256,
-                "canonicalization": LEGACY_CANONICALIZATION,
+                "digest": _historical_sha256(original),
+                "canonicalization": HISTORICAL_CANONICALIZATION,
             },
             {
                 "alg": "sha256",
-                "digest": sha256_jcs_hex(record),
+                "digest": legacy_sha256,
                 "canonicalization": "rfc8785-jcs",
             },
         ]
@@ -994,9 +1017,11 @@ def akousma_to_auditum(
 
         manifest["genesis_id"] = genesis_id
         manifest["head_ids"] = [genesis_id]
-        from auditum.dag import _sync_bundle_metadata
-        manifest = _sync_bundle_metadata(work_dir, manifest, include_markdown=include_markdown)
-
+        # Only the new genesis and its optional signature and human-readable
+        # preview change. Preserve metadata of all other objects verbatim.
+        from auditum.container import role_for_path, media_type_for_path, default_compression_for_path
+        manifest["entries"].pop(gen_path.relative_to(work_dir).as_posix())
+        changed = [new_gen_path]
         if signing_private_key is not None:
             sig_rel, _, sig_bytes = auditum.sign_layer_bytes(
                 new_gen_bytes,
@@ -1009,7 +1034,24 @@ def akousma_to_auditum(
             spath.parent.mkdir(parents=True, exist_ok=True)
             spath.write_bytes(sig_bytes)
             os.chmod(spath, 0o644)
-            manifest = _sync_bundle_metadata(work_dir, manifest, include_markdown=include_markdown)
+            changed.append(spath)
+        if include_markdown:
+            md = work_dir / "AUDITUM.md"
+            md.write_text(auditum.render_auditum_md(
+                manifest, {genesis_id: gen_obj},
+                present_disclosure_ids={x["disclosure_id"] for x in disclosure_bindings},
+                signature_count=int(signing_private_key is not None)), encoding="utf-8")
+            changed.append(md)
+        for path in changed:
+            rel = path.relative_to(work_dir).as_posix()
+            blob = path.read_bytes()
+            manifest["entries"][rel] = {
+                "bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest(),
+                "role": role_for_path(rel), "media_type": media_type_for_path(rel),
+                "compression": "stored" if default_compression_for_path(rel) == 0 else "deflate",
+            }
+        (work_dir / MANIFEST_NAME).write_bytes(canonicalize_bytes(manifest))
+        auditum.verify(work_dir).raise_if_invalid()
 
         # 6. Append Core observation layer(s) (carrying feature_refs for any offloaded DSP blobs)
         aud_block = record.get("auditum") if isinstance(record.get("auditum"), dict) else {}
@@ -1205,6 +1247,7 @@ def akousma_to_auditum(
                     break
 
         # Optional decoupled media_release layer (required if non-local projection keeps embedded audio)
+        release_id = None
         if embedded_media_sha and (media_release_audience or media_release_authority):
             rel_auth = str(media_release_authority or gov_authority)[:512]
             rel_layer: dict[str, Any] = {
@@ -1220,7 +1263,7 @@ def akousma_to_auditum(
                     "revoked": False,
                 }],
             }
-            _, manifest = auditum.append_layer(
+            release_id, manifest = auditum.append_layer(
                 work_dir,
                 rel_layer,
                 parent_ids=sorted(manifest["head_ids"]),
@@ -1253,50 +1296,28 @@ def akousma_to_auditum(
                 include_markdown=include_markdown,
             )
 
-        # 10. Apply redacted / absent projection receipt cleanly while preserving ancestor layer hashes
-        if target_projection == "redacted" or should_strip_disclosures:
-            stripped_disc_ids: list[str] = []
-            disc_dir = work_dir / "disclosures" / "sha256"
-            if disc_dir.is_dir():
-                for dfile in sorted(disc_dir.glob("*.json")):
-                    dobj = json.loads(dfile.read_text(encoding="utf-8"))
-                    if target_projection == "absent" or dobj.get("audience") in effective_strip_audiences:
-                        stripped_disc_ids.append(f"sha256:{dfile.stem}")
-                        dfile.unlink()
-                if not any(disc_dir.iterdir()):
-                    disc_dir.rmdir()
-                    if (work_dir / "disclosures").is_dir() and not any((work_dir / "disclosures").iterdir()):
-                        (work_dir / "disclosures").rmdir()
-
-            absences = [
-                {
-                    "absence_kind": "unavailable",
-                    "subject": f"disclosure:{did}",
-                    "attributed_to": gov_authority,
-                }
-                for did in sorted(stripped_disc_ids)
-            ]
-            manifest["projection"] = target_projection
-            manifest = _sync_bundle_metadata(work_dir, manifest, include_markdown=False)
-            receipt_layer: dict[str, Any] = {
-                "kind": "governance",
-                "subtype": "projection_receipt",
-                "authority": gov_authority,
-                "target_projection": target_projection,
-                "stripped_disclosure_ids": sorted(stripped_disc_ids),
-                "stripped_media_sha256": [],
-                "absences": absences,
+        if nonlocal_export:
+            # Only authoring inputs supplied by the local host can approve
+            # freshly minted releases. Never authorize an imported declaration.
+            context = {
+                "destination_audience": media_release_audience or "public",
+                "evaluation_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "public_fields_reviewed": True,
+                "reviewed_profiles": [AUDITUM_AKOUSMA_PROFILE_ID],
+                "approved_receipts": [release_id] if release_id and media_release_audience else [],
+                "approved_external": [sha256_jcs_hex(m) for m in manifest["media"]
+                                      if m["status"] == "external" and external_resolvers],
+                **(export_context or {}),
             }
-            _, manifest = auditum.append_layer.__wrapped__(
-                work_dir,
-                receipt_layer,
-                parent_ids=sorted(manifest["head_ids"]),
-                created_at=created_at,
-                signing_private_key=signing_private_key,
-                signer_label=signer_label,
-                signature_purpose="governance" if signing_private_key else None,
-                include_markdown=include_markdown,
+            projected = Path(tmp_str) / "projected.auditum.d"
+            auditum.project(
+                work_dir, projected, target_projection=target_projection, authority=gov_authority,
+                strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
+                context=context, created_at=created_at, signing_private_key=signing_private_key,
+                signer_label=signer_label, include_markdown=include_markdown,
             )
+            work_dir = projected
+            auditum.authorize_export(work_dir, context)
 
         # 11. Verify fail-closed before emitting bytes or writing output
         report = auditum.verify(work_dir, verify_signatures=bool(signing_private_key))
@@ -1305,7 +1326,7 @@ def akousma_to_auditum(
         if output_path is None:
             packed_tmp = Path(tmp_str) / "out.auditum"
             auditum.pack(work_dir, packed_tmp, overwrite=True, verify_signatures=bool(signing_private_key))
-            return packed_tmp.read_bytes()
+            return read_archive_bytes(packed_tmp)[0]
 
         dst = Path(output_path)
         if dst.suffix == ".auditum":
@@ -1320,33 +1341,63 @@ def akousma_to_auditum(
         return dst
 
 
-def _open_container_any(
-    source: Path | str | bytes,
-    *,
-    verify_signatures: bool = False,
-    registry: dict[str, Any] | None = None,
-) -> tuple[auditum.VerificationReport, auditum.ContainerData, str | None]:
-    """Load and verify a .auditum path, .auditum.d/ path, or raw .auditum bytes."""
-    if isinstance(source, bytes):
-        archive_sha256 = hashlib.sha256(source).hexdigest()
-        with tempfile.TemporaryDirectory(prefix="akousma-auditum-read-") as tmp_str:
-            tmp_file = Path(tmp_str) / "input.auditum"
-            tmp_file.write_bytes(source)
-            report = auditum.verify(tmp_file, verify_signatures=verify_signatures, registry=registry)
-            if not report.ok:
-                first = report.errors[0]
-                raise ValueError(f"Invalid Auditum archive [{first.code}]: {first.message}")
-            container = load_container(tmp_file)
-            return report, container, archive_sha256
+MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+ARCHIVE_LIMITS = auditum.ContainerLimits(max_media_bytes=MAX_ARCHIVE_BYTES, max_metadata_bytes=MAX_ARCHIVE_BYTES)
 
-    src_path = Path(source)
-    archive_sha256 = hashlib.sha256(src_path.read_bytes()).hexdigest() if src_path.is_file() else None
-    report = auditum.verify(src_path, verify_signatures=verify_signatures, registry=registry)
-    if not report.ok:
-        first = report.errors[0]
-        raise ValueError(f"Invalid Auditum archive [{first.code}]: {first.message}")
-    container = load_container(src_path)
-    return report, container, archive_sha256
+
+def read_archive_bytes(source: Path | str | bytes) -> tuple[bytes, str]:
+    """Bound the packed input before parsing, hashing the same bytes that will be verified."""
+    digest = hashlib.sha256()
+    if isinstance(source, bytes):
+        if len(source) > MAX_ARCHIVE_BYTES:
+            raise ValueError("Auditum archive exceeds 64 MiB limit")
+        return source, hashlib.sha256(source).hexdigest()
+    chunks = []
+    size = 0
+    with Path(source).open("rb") as fp:
+        while chunk := fp.read(1024 * 1024):
+            size += len(chunk)
+            if size > MAX_ARCHIVE_BYTES:
+                raise ValueError("Auditum archive exceeds 64 MiB limit")
+            digest.update(chunk)
+            chunks.append(chunk)
+    return b"".join(chunks), digest.hexdigest()
+
+
+def _open_container_any(source, *, verify_signatures=False, registry=None, approved_pruning=(), packed=None):
+    """Read exactly one bounded container and verify the in-memory snapshot."""
+    try:
+        if not isinstance(source, bytes) and Path(source).is_dir():
+            digest = None
+            container = load_container(source, limits=ARCHIVE_LIMITS)
+        else:
+            raw, digest = packed if packed is not None else read_archive_bytes(source)
+            with tempfile.TemporaryDirectory(prefix="akousma-auditum-read-") as root:
+                path = Path(root) / "input.auditum"
+                path.write_bytes(raw)
+                container = load_container(path, limits=ARCHIVE_LIMITS)
+        report = auditum.verify_container(
+            container, verify_signatures=verify_signatures, registry=registry,
+            approved_pruning=approved_pruning, limits=ARCHIVE_LIMITS,
+        )
+        report.raise_if_invalid()
+    except auditum.AuditumError as exc:
+        raise ValueError(f"Invalid Auditum archive: {exc}") from exc
+    return report, container, digest
+
+
+def auditum_public_evidence(source, *, verify_signatures=False) -> dict[str, Any]:
+    """Verified structural evidence only. Excludes arbitrary prose, payloads and identities."""
+    report, container, digest = _open_container_any(source, verify_signatures=verify_signatures)
+    layers, _ = _extract_layers_and_disclosures(container)
+    return {
+        "genesis_id": container.manifest["genesis_id"], "archive_sha256": digest,
+        "projection": container.manifest["projection"], "pruning": report.pruning,
+        "head_ids": sorted(container.manifest["head_ids"]),
+        "layers": [{"layer_id": lid, "kind": layer["kind"], "parent_ids": layer["parent_ids"]}
+                   for lid, layer in sorted(layers.items())],
+        "media_statuses": [entry["status"] for entry in container.manifest["media"]],
+    }
 
 
 def _extract_layers_and_disclosures(
@@ -1408,7 +1459,7 @@ def _extract_overlays_from_layers(
             "target_record_sha256": str(ov_ext.get("target_record_sha256") or ""),
             "parent_overlay_ids": list(ov_ext.get("parent_overlay_ids") or []),
             "kind": str(ov_ext["overlay_kind"]),
-            "created_at": str(layer.get("created_at") or "1970-01-01T00:00:00Z"),
+            "created_at": str(ov_ext.get("original_created_at") or layer.get("created_at") or "1970-01-01T00:00:00Z"),
             "actor": str(actor_obj.get("id") or "operator"),
             "payload": payload,
         }
@@ -1452,6 +1503,15 @@ def auditum_to_akousma(
         verify_signatures=verify_signatures,
         registry=registry,
     )
+    record = _decode_akousma(container, verify_legacy_digest=verify_legacy_digest, apply_overlays=apply_overlays)
+    # Exact archival reconstruction is for digest comparison only. A normal
+    # decode never imports a producer-local path as a recipient locator.
+    if not verify_legacy_digest and isinstance(record.get("audio"), dict):
+        record["audio"].pop("uri", None)
+    return record
+
+
+def _decode_akousma(container, *, verify_legacy_digest=False, apply_overlays=False):
     layers, disclosures = _extract_layers_and_disclosures(container)
     genesis_id = container.manifest["genesis_id"]
 
@@ -1511,13 +1571,15 @@ def auditum_to_akousma(
         record["extensions"] = deepcopy(profile["extensions"])
     if isinstance(profile.get("extra_top_level"), dict):
         for k, v in profile["extra_top_level"].items():
+            if k in _KNOWN_RECORD_KEYS:
+                raise ValueError("Reserved key in extra_top_level")
             record[k] = deepcopy(v)
 
     # Restore export-safe audio_meta
     audio_meta = profile.get("audio_meta")
     if isinstance(audio_meta, dict):
         audio_out: dict[str, Any] = {"asset_id": audio_meta["asset_id"]}
-        for key in ("type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id"):
+        for key in ("type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id", "media"):
             if key in audio_meta:
                 audio_out[key] = deepcopy(audio_meta[key])
         record["audio"] = audio_out
@@ -1541,15 +1603,12 @@ def auditum_to_akousma(
         elif target == "audio.uri" and isinstance(payload.get("audio_uri"), str) and isinstance(record.get("audio"), dict):
             record["audio"]["uri"] = payload["audio_uri"]
 
-    # Clean empty container keys that did not exist in strict 1.9 representation records
-    if record.get("schema_version") == "1.9.0":
-        for opt_empty in ("listening", "tags", "annotations"):
-            if opt_empty in record and not record[opt_empty]:
-                record.pop(opt_empty, None)
+    if record["akousma_id"] != profile["akousma_id"] or record["schema_version"] != profile["schema_version"]:
+        raise ValueError("Disclosures cannot redefine the canonical identity")
 
     if verify_legacy_digest and "legacy_source_sha256" in profile:
         recomputed = canonical_legacy_sha256(record)
-        if recomputed != profile["legacy_source_sha256"]:
+        if profile["legacy_source_sha256"] not in (recomputed, _historical_sha256(record)):
             # RFC 8785 JCS normalizes IEEE-754 integer-valued floats (e.g. 8.0 -> 8);
             # accept when genesis legacy_digests confirms exact RFC 8785 JCS equivalence.
             jcs_digests = {
@@ -1557,7 +1616,9 @@ def auditum_to_akousma(
                 for item in ((genesis_layer or {}).get("legacy_digests") or [])
                 if isinstance(item, dict) and item.get("canonicalization") == "rfc8785-jcs"
             }
-            if sha256_jcs_hex(record) not in jcs_digests:
+            historical = {d.get("digest") for d in (genesis_layer or {}).get("legacy_digests", [])
+                          if d.get("canonicalization") == HISTORICAL_CANONICALIZATION}
+            if sha256_jcs_hex(record) not in jcs_digests or profile["legacy_source_sha256"] not in historical:
                 raise ValueError(
                     f"Legacy digest mismatch after reconstruction: {recomputed} != {profile['legacy_source_sha256']}"
                 )
@@ -1584,6 +1645,10 @@ def auditum_summary_for_index(
         verify_signatures=verify_signatures,
         registry=registry,
     )
+    return _summary(report, container, archive_sha256)
+
+
+def _summary(report, container, archive_sha256):
     manifest = container.manifest
     layers, disclosures = _extract_layers_and_disclosures(container)
     genesis_id = manifest["genesis_id"]
@@ -1679,6 +1744,7 @@ __all__ = [
     "AUDITUM_CORE_PROFILE_ID",
     "AUDITUM_GOVERNANCE_PROFILE_ID",
     "LEGACY_CANONICALIZATION",
+    "HISTORICAL_CANONICALIZATION",
     "FEATURE_OFFLOAD_THRESHOLD_BYTES",
     "canonical_legacy_sha256",
     "load_auditum_akousma_profile_schema",
@@ -1687,4 +1753,6 @@ __all__ = [
     "auditum_extract_overlays",
     "auditum_to_akousma",
     "auditum_summary_for_index",
+    "auditum_public_evidence",
+    "read_archive_bytes",
 ]

@@ -105,6 +105,29 @@
         "ext": {
           "type": "string",
           "pattern": "^[a-z0-9]{1,16}$"
+        },
+        "media": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "container": {
+              "type": "string"
+            },
+            "codec": {
+              "type": "string"
+            },
+            "bit_depth": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "codec_history": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Known encode/transcode steps, oldest first."
+            }
+          }
         }
       }
     },

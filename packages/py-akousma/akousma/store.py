@@ -5,6 +5,7 @@ from . import (
     OVERLAY_KINDS,
     AkousmataStore,
     default_store_path,
+    topological_overlays, fold_overlays, auditum_public_evidence,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "OVERLAY_CONTRACT",
     "OVERLAY_KINDS",
     "default_store_path",
+    "topological_overlays", "fold_overlays", "auditum_public_evidence",
 ]

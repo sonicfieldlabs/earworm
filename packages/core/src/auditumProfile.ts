@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { readFileSync } from "node:fs";
+import { Ajv } from "ajv";
 import { createHash } from "node:crypto";
 
 export const AUDITUM_AKOUSMA_PROFILE_ID = "org.sonicfieldlabs.akousma/1";
@@ -14,7 +16,9 @@ const PRIVATE_KEYS = new Set([
   "private_note",
   "private_notes",
   "_private",
-  "_private_notes"
+  "_private_notes", "private_profile", "human_profile", "human_akousma_id",
+  "owner_listener_id", "withheld_transcript", "transcript", "transcription",
+  "transcript_text", "transcript_withheld", "covenant_prose", "location", "location_set"
 ]);
 
 const COVENANT_SAFE_KEYS = new Set([
@@ -26,8 +30,7 @@ const COVENANT_SAFE_KEYS = new Set([
   "extends",
   "rules_applied",
   "withheld",
-  "commitments",
-  "note"
+  "commitments"
 ]);
 
 const KNOWN_RECORD_KEYS = new Set([
@@ -51,10 +54,9 @@ const KNOWN_RECORD_KEYS = new Set([
   "location"
 ]);
 
-const ALLOWED_SCHEMA_VERSIONS = new Set([
-  "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0",
-  "1.5.0", "1.6.0", "1.7.0", "1.8.0", "1.9.0"
-]);
+const profileValidator = new Ajv({ allErrors: true, strict: false }).compile(
+  JSON.parse(readFileSync(new URL("../schemas/auditum-akousma-profile.schema.json", import.meta.url), "utf8"))
+);
 
 const LISTENER_TYPE_MAP: Record<string, "human" | "model" | "sensor" | "ensemble"> = {
   human: "human",
@@ -169,18 +171,27 @@ function normalizeRfc3339(value: unknown): string {
 function stripPrivateEntries(
   value: unknown,
   path: string[],
-  out: Array<{ path: string[]; value: unknown }>
+  out: Array<{ path: string[]; value: unknown }>,
+  privateAccount = false
 ): unknown {
   if (Array.isArray(value)) {
-    return value.map((item, idx) => stripPrivateEntries(item, [...path, String(idx)], out));
+    return value.map((item, idx) => stripPrivateEntries(item, [...path, String(idx)], out, privateAccount));
   }
   if (!isPlainObject(value)) return value;
   const cleaned: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value)) {
-    if (PRIVATE_KEYS.has(k)) {
+    if (k === "covenant") {
+      if (isPlainObject(v)) {
+        const safe = Object.fromEntries(Object.entries(v).filter(([key]) => COVENANT_SAFE_KEYS.has(key) || key === "note"));
+        cleaned[k] = stripPrivateEntries(safe, [...path, k], out, privateAccount);
+      }
+    } else if (PRIVATE_KEYS.has(k) || (k === "note" && path.at(-1) === "covenant") ||
+        (k === "value" && [value.key, value.namespace].some((key) => typeof key === "string" && PRIVATE_KEYS.has(key))) ||
+        (privateAccount && ["notes", "note", "place", "listener_id", "actor", "attributed_to",
+          "summary", "subject", "heard_at", "listener_name"].includes(k))) {
       out.push({ path: [...path, k], value: structuredClone(v) });
     } else {
-      cleaned[k] = stripPrivateEntries(v, [...path, k], out);
+      cleaned[k] = stripPrivateEntries(v, [...path, k], out, privateAccount);
     }
   }
   return cleaned;
@@ -219,51 +230,8 @@ function sanitizeCovenant(raw: Record<string, unknown>): Record<string, unknown>
 export function validateAuditumAkousmaProfile(value: unknown): string[] {
   if (!isPlainObject(value)) return ["<root>: profile must be an object"];
   if (!isFiniteJson(value)) return ["<root>: profile must contain finite JSON numbers"];
-  const errors: string[] = [];
-  if (value.profile !== AUDITUM_AKOUSMA_PROFILE_ID) {
-    errors.push(`profile: expected ${AUDITUM_AKOUSMA_PROFILE_ID}`);
-  }
-  if (typeof value.akousma_id !== "string" || !value.akousma_id.trim()) {
-    errors.push("akousma_id: required non-empty string");
-  }
-  if (typeof value.schema_version !== "string" || !ALLOWED_SCHEMA_VERSIONS.has(value.schema_version)) {
-    errors.push("schema_version: unsupported schema version");
-  }
-  if (!isPlainObject(value.provenance)) {
-    errors.push("provenance: required object");
-  } else {
-    for (const k of ["source_type", "origin", "originating_app"]) {
-      if (typeof value.provenance[k] !== "string" || !String(value.provenance[k]).trim()) {
-        errors.push(`provenance.${k}: required non-empty string`);
-      }
-    }
-  }
-  if (!isPlainObject(value.lineage) || !Array.isArray(value.lineage.parent_akousma_ids)) {
-    errors.push("lineage.parent_akousma_ids: required array");
-  }
-  if ("covenant" in value) {
-    if (!isPlainObject(value.covenant)) {
-      errors.push("covenant: must be an object");
-    } else {
-      if (value.covenant.content_included !== false) {
-        errors.push("covenant.content_included: must be false (raw covenant prose prohibited)");
-      }
-      if (typeof value.covenant.id !== "string" || !value.covenant.id.trim()) {
-        errors.push("covenant.id: required non-empty string");
-      }
-      for (const k of Object.keys(value.covenant)) {
-        if (k !== "content_included" && !COVENANT_SAFE_KEYS.has(k)) {
-          errors.push(`covenant.${k}: unexpected property (prose not permitted)`);
-        }
-      }
-    }
-  }
-  if ("legacy_source_sha256" in value) {
-    if (typeof value.legacy_source_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(value.legacy_source_sha256)) {
-      errors.push("legacy_source_sha256: must be 64 lowercase hex characters");
-    }
-  }
-  return errors;
+  if (profileValidator(value)) return [];
+  return (profileValidator.errors ?? []).map((e) => e.instancePath + " " + e.message);
 }
 
 export function buildAuditumAkousmaProfile(
@@ -273,7 +241,14 @@ export function buildAuditumAkousmaProfile(
   if (!isPlainObject(record) || typeof record.akousma_id !== "string" || !record.akousma_id.trim()) {
     throw new Error("buildAuditumAkousmaProfile: record must be an object with akousma_id");
   }
+  if (!isFiniteJson(record)) throw new Error("Invalid non-finite record");
   const legacySha = sha256Hex(canonicalSortJson(record));
+  const privateEntries: Array<{ path: string[]; value: unknown }> = [];
+  const { location, ...source } = record;
+  const app = isPlainObject(source.extensions) ? source.extensions["akousmata.app"] : null;
+  const privateAccount = isPlainObject(app) && isPlainObject(app.human_record) && app.human_record.privacy === "private";
+  const clean = stripPrivateEntries(source, [], privateEntries, privateAccount) as Record<string, unknown>;
+  record = { ...clean, akousma_id: record.akousma_id };
   const createdAt = normalizeRfc3339(record.created_at);
   const prov = isPlainObject(record.provenance) ? record.provenance : {};
   const rawCov = isPlainObject(record.covenant) ? record.covenant : null;
@@ -319,24 +294,10 @@ export function buildAuditumAkousmaProfile(
     });
   };
 
-  if (isPlainObject(record.location)) {
-    addDisclosure("owner_local", "location", "location", { location: structuredClone(record.location) });
+  if (isPlainObject(location)) {
+    addDisclosure("owner_local", "location", "location", { location: structuredClone(location) });
   }
-
-  const privateEntries: Array<{ path: string[]; value: unknown }> = [];
-  const cleanListening = stripPrivateEntries(record.listening ?? {}, ["listening"], privateEntries) as Record<string, unknown>;
-  const cleanAnnotations = stripPrivateEntries(record.annotations ?? {}, ["annotations"], privateEntries) as Record<string, unknown>;
-  const cleanExtensions = stripPrivateEntries(record.extensions ?? {}, ["extensions"], privateEntries) as Record<string, unknown>;
-  const extraTop: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(record)) {
-    if (!KNOWN_RECORD_KEYS.has(k)) {
-      if (PRIVATE_KEYS.has(k)) {
-        privateEntries.push({ path: [k], value: structuredClone(v) });
-      } else {
-        extraTop[k] = stripPrivateEntries(v, [k], privateEntries);
-      }
-    }
-  }
+  const extraTop = Object.fromEntries(Object.entries(record).filter(([k]) => !KNOWN_RECORD_KEYS.has(k)));
   if (privateEntries.length > 0) {
     addDisclosure("owner_local", "private_note", "private_entries", { private_entries: privateEntries });
   }
@@ -350,7 +311,7 @@ export function buildAuditumAkousmaProfile(
       media_ref_id: "m0",
       ext: extMatch ? extMatch[1] : "wav"
     };
-    for (const k of ["type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id"]) {
+    for (const k of ["type", "content_hash", "duration_seconds", "sample_rate", "channels", "provenance_id", "media"]) {
       if (record.audio[k] !== undefined && record.audio[k] !== null) {
         audioMeta[k] = structuredClone(record.audio[k]);
       }
@@ -362,15 +323,15 @@ export function buildAuditumAkousmaProfile(
 
   const profile: AuditumAkousmaProfile = {
     profile: AUDITUM_AKOUSMA_PROFILE_ID,
-    akousma_id: record.akousma_id,
+    akousma_id: String(record.akousma_id),
     schema_version: typeof record.schema_version === "string" ? record.schema_version : "1.6.0",
     created_at: typeof record.created_at === "string" ? record.created_at : createdAt,
     provenance: structuredClone(prov),
     lineage: structuredClone(isPlainObject(record.lineage) ? record.lineage : { parent_akousma_ids: [] }),
-    listening: cleanListening,
-    tags: Array.isArray(record.tags) ? record.tags.map(String) : [],
-    annotations: cleanAnnotations,
-    extensions: cleanExtensions,
+    ...(isPlainObject(record.listening) && { listening: record.listening }),
+    ...(Array.isArray(record.tags) && { tags: record.tags.map(String) }),
+    ...(isPlainObject(record.annotations) && { annotations: record.annotations }),
+    ...(isPlainObject(record.extensions) && { extensions: record.extensions }),
     legacy_source_sha256: legacySha
   };
   if (typeof record.session_id === "string" && record.session_id) profile.session_id = record.session_id;
@@ -403,6 +364,7 @@ export function akousmaToAuditumLayers(
   options: { authority?: string } = {}
 ): AuditumLayerBundle {
   const built = buildAuditumAkousmaProfile(record, options);
+  record = { ...built.profile };
   const createdAt = normalizeRfc3339(record.created_at);
   const prov = isPlainObject(record.provenance) ? record.provenance : {};
   const originatingApp = typeof prov.originating_app === "string" && prov.originating_app ? prov.originating_app : "earworm";
@@ -422,7 +384,7 @@ export function akousmaToAuditumLayers(
     legacy_digests: [{
       alg: "sha256",
       digest: built.legacy_source_sha256,
-      canonicalization: "python-json-sort-keys"
+      canonicalization: "rfc8785-jcs"
     }],
     ext: {
       [AUDITUM_AKOUSMA_PROFILE_ID]: built.profile
