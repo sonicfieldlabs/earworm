@@ -2773,12 +2773,14 @@ def auditum_extract_overlays(
     *,
     verify_signatures: bool = False,
     registry: dict[str, Any] | None = None,
+    policies: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify an Auditum Record and return its akousma overlays, rehydrating any present disclosures."""
     _report, container, _archive_sha = _open_container_any(
         source,
         verify_signatures=verify_signatures,
         registry=registry,
+        policies=policies,
     )
     layers, disclosures = _extract_layers_and_disclosures(container)
     return _extract_overlays_from_layers(layers, disclosures)
@@ -3036,6 +3038,7 @@ def _summary(report, container, archive_sha256):
                 "pruned_layer_ids": list(layer.get("pruned_layer_ids") or []),
                 "pruned_media_sha256": list(layer.get("pruned_media_sha256") or []),
                 "pruned_disclosure_ids": list(layer.get("pruned_disclosure_ids") or []),
+                "pruned_feature_sha256": list(layer.get("pruned_feature_sha256") or []),
                 "authority": str(layer.get("authority") or ""),
                 "reason": str(layer.get("reason") or ""),
             })

@@ -16,6 +16,7 @@ import pytest
 from akousma.auditum_bridge import (
     _extract_layers_and_disclosures,
     akousma_to_auditum,
+    auditum_extract_overlays,
     auditum_public_evidence,
     auditum_summary_for_index,
     auditum_to_akousma,
@@ -428,3 +429,118 @@ def test_derivation_source_genesis_ids_and_draft3_collection(tmp_path: Path) -> 
     with AkousmataStore(tmp_path / "store") as store:
         indexed = store.put_auditum(child_packed)
         assert indexed["source_genesis_ids"] == [parent_gid]
+
+
+def test_extract_overlays_forwards_policies_fail_closed(tmp_path: Path) -> None:
+    cov_sha = hashlib.sha256(b"overlay-policy-source").hexdigest()
+    rec = akousma.new_akousma(
+        audio={"asset_id": "ov_pol_1", "duration_seconds": 1.0},
+        originating_app="oida",
+        summary="Overlay policy check",
+        listening={"oida.mode": {"summary": "mode", "payload": {"listening_mode": "voice-speech"}}},
+        covenant=akousma.covenant("overlay-policy/1", sha256_hex=cov_sha),
+    )
+    allow_policy = _make_policy_doc(
+        policy_id="overlay-policy/1",
+        source_sha256=cov_sha,
+        constraints={"listening_modes": {"allow": ["voice-speech"]}},
+    )
+    deny_policy = _make_policy_doc(
+        policy_id="overlay-policy/1",
+        source_sha256=cov_sha,
+        constraints={"listening_modes": {"deny": ["voice-speech"]}},
+    )
+    with AkousmataStore(tmp_path / "store") as store:
+        rid = store.put(rec)
+        store.append_overlay(rid, kind="summary_rename", payload={"summary": "Renamed clip"})
+        archive = tmp_path / "ov_pol.auditum"
+        store.export_record_as_auditum(rid, archive, target_projection="full", policies=[allow_policy])
+
+        overlays = auditum_extract_overlays(archive, policies=[allow_policy])
+        assert len(overlays) == 1
+        assert overlays[0]["payload"]["summary"] == "Renamed clip"
+
+        with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+            auditum_extract_overlays(archive, policies=[deny_policy])
+
+        # Store verified_auditum and put_auditum forward policies too
+        with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+            store.put_auditum(archive, policies=[deny_policy])
+        admitted = store.put_auditum(archive, policies=[allow_policy])
+        assert admitted["policy_status"] == "conformant"
+        with pytest.raises(ValueError, match="AUDITUM_E_POLICY_VIOLATION"):
+            store.verified_auditum(admitted["genesis_id"], policies=[deny_policy])
+
+
+def test_pruned_feature_sha256_preserved_in_summary_and_store_registry(tmp_path: Path) -> None:
+    wav = _make_wav_bytes()
+    wav_sha = hashlib.sha256(wav).hexdigest()
+    bundle = tmp_path / "feat_cut.auditum.d"
+    _, _, gid = auditum.init_bundle(
+        bundle,
+        subject="Feature forgetting ledger test",
+        media_files=[("m0", wav, "wav", "audio/wav")],
+    )
+    stft_raw = auditum.encode_tensor([[(1.0, 0.2), (0.3, -0.4)]], [1, 2], "complex64")
+    stft_sha = hashlib.sha256(stft_raw).hexdigest()
+    stft_ref = {
+        "sha256": stft_sha,
+        "mime": "application/octet-stream",
+        "kind": "stft",
+        "path": f"features/sha256/{stft_sha}.c64",
+        "dtype": "complex64",
+        "representation_class": "spectral_tensor",
+        "reconstructability": "reconstructable_spectral",
+        "source_media_ref": "m0",
+        "source_media_sha256": wav_sha,
+        "tensor": {"shape": [1, 2], "axes": ["time", "freq"], "layout": "c_contiguous_le"},
+        "spectral": {"transform": "stft", "sample_rate_hz": 16000, "phase_preserved": True},
+    }
+    auditum.append_layer(
+        bundle,
+        {
+            "kind": "observation",
+            "listener": {"type": "model", "id": "dsp"},
+            "time_basis": "unanchored",
+            "media_ref": "m0",
+            "tiers": [],
+            "feature_refs": [stft_ref],
+        },
+        parent_ids=[gid],
+        features=[(stft_raw, "c64", "application/octet-stream")],
+    )
+    tombstone_id, _ = auditum.forget_items(
+        bundle,
+        pruned_media_sha256=[wav_sha],
+        cascade_reconstructable_features=True,
+        authority="owner",
+        reason="withdraw media and reconstructable feature",
+    )
+    packed = tmp_path / "feat_cut.auditum"
+    auditum.pack(bundle, packed)
+
+    summary = auditum_summary_for_index(packed)
+    assert summary["forgetting_tombstones"][0]["pruned_feature_sha256"] == [stft_sha]
+
+    approval = (gid, tombstone_id, "encounter")
+    with AkousmataStore(tmp_path / "store") as store:
+        indexed = store.put_auditum(packed, approved_pruning=[approval])
+        assert indexed["pruning"] == "authorized_pruned"
+        assert store._auditum_tombstone_registry()[gid]["pruned_feature_sha256"] == [stft_sha]
+
+        # Simulate a legacy auditum_cuts row missing pruned_feature_sha256 and confirm monotonic upgrade
+        legacy_targets = {
+            "pruned_layer_ids": [],
+            "pruned_media_sha256": [wav_sha],
+            "pruned_disclosure_ids": [],
+        }
+        store.conn.execute(
+            "UPDATE auditum_cuts SET targets=? WHERE genesis_id=? AND layer_id=? AND scope=?",
+            (json.dumps(legacy_targets), gid, tombstone_id, "encounter"),
+        )
+        store.conn.commit()
+        assert "pruned_feature_sha256" not in store._auditum_tombstone_registry()[gid]
+
+        store.put_auditum(packed, approved_pruning=[approval])
+        assert store._auditum_tombstone_registry()[gid]["pruned_feature_sha256"] == [stft_sha]
+

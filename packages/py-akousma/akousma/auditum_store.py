@@ -256,7 +256,11 @@ class ArchiveStore:
         for gid, raw in self.conn.execute("SELECT genesis_id,targets FROM auditum_cuts"):
             bag = registry.setdefault(gid, {})
             for key, values in json.loads(raw).items():
-                bag.setdefault(key, []).extend(values)
+                if values:
+                    existing = bag.setdefault(key, [])
+                    for item in values:
+                        if item not in existing:
+                            existing.append(item)
         return registry
 
     def _approved_cuts(self):
@@ -272,11 +276,44 @@ class ArchiveStore:
         for lid, layer in layers.items():
             scope = layer.get("scope", "encounter")
             if layer["kind"] == "forgetting" and (gid, lid, scope) in approved:
-                targets = {key: layer[key] for key in (
-                    "pruned_layer_ids", "pruned_media_sha256", "pruned_disclosure_ids")}
-                inserted = self.conn.execute("INSERT OR IGNORE INTO auditum_cuts VALUES (?,?,?,?)",
-                                             (gid, lid, scope, json.dumps(targets)))
-                new_policy |= inserted.rowcount > 0
+                targets = {
+                    key: list(layer.get(key) or ())
+                    for key in (
+                        "pruned_layer_ids",
+                        "pruned_media_sha256",
+                        "pruned_disclosure_ids",
+                        "pruned_feature_sha256",
+                    )
+                }
+                existing_row = self.conn.execute(
+                    "SELECT targets FROM auditum_cuts WHERE genesis_id=? AND layer_id=? AND scope=?",
+                    (gid, lid, scope),
+                ).fetchone()
+                if existing_row is None:
+                    self.conn.execute(
+                        "INSERT INTO auditum_cuts VALUES (?,?,?,?)",
+                        (gid, lid, scope, json.dumps(targets)),
+                    )
+                    new_policy = True
+                else:
+                    prev_targets = json.loads(existing_row[0])
+                    merged = dict(prev_targets)
+                    changed = False
+                    for key, vals in targets.items():
+                        cur_list = list(merged.get(key) or ())
+                        additions = [v for v in vals if v not in cur_list]
+                        if additions:
+                            merged[key] = cur_list + additions
+                            changed = True
+                        elif key not in merged and key == "pruned_feature_sha256" and vals:
+                            merged[key] = list(vals)
+                            changed = True
+                    if changed:
+                        self.conn.execute(
+                            "UPDATE auditum_cuts SET targets=? WHERE genesis_id=? AND layer_id=? AND scope=?",
+                            (json.dumps(merged), gid, lid, scope),
+                        )
+                        new_policy = True
             if layer["kind"] == "governance" and layer["subtype"] == "media_release":
                 for receipt in layer["media_releases"]:
                     if receipt.get("revoked") and receipt["genesis_id"] == gid:
@@ -391,7 +428,7 @@ class ArchiveStore:
                 allowed.append(dest)
         return allowed, sorted(revoked - set(allowed))
 
-    def verified_auditum(self, genesis_id):
+    def verified_auditum(self, genesis_id, *, policies=None):
         """Resolve an indexed snapshot and its verified entries under the current host ledger."""
         summary = self.get_auditum(genesis_id)
         if summary is None:
@@ -400,7 +437,10 @@ class ArchiveStore:
         if path.resolve() != path or not path.is_file():
             raise KeyError("Archive object missing or unsafe")
         report, container, digest = bridge._open_container_any(
-            path, registry=self._auditum_tombstone_registry(), approved_pruning=self._approved_cuts(),
+            path,
+            registry=self._auditum_tombstone_registry(),
+            approved_pruning=self._approved_cuts(),
+            policies=policies,
         )
         if digest != summary["archive_sha256"] or container.manifest["genesis_id"] != genesis_id:
             raise ValueError("Stored archive failed integrity verification")
@@ -624,7 +664,7 @@ class ArchiveStore:
             self.conn.execute("INSERT INTO auditum_materialized VALUES (?,?,?)", (rid, gid, digest))
 
     def put_auditum(self, path_or_bytes, *, verify_signatures=False, import_akousma=False,
-                    approved_pruning=(), media_policy=None, audience=None):
+                    approved_pruning=(), media_policy=None, audience=None, policies=None):
         """Verify and admit one snapshot under a writer lock, preserving historical policy."""
         with self.write_transaction():
             if not isinstance(path_or_bytes, bytes) and Path(path_or_bytes).is_dir():
@@ -637,7 +677,7 @@ class ArchiveStore:
             approved = self._approved_cuts() | set(approved_pruning)
             report, container, digest = bridge._open_container_any(
                 raw, verify_signatures=verify_signatures, registry=self._auditum_tombstone_registry(),
-                approved_pruning=approved, packed=(raw, digest),
+                approved_pruning=approved, packed=(raw, digest), policies=policies,
             )
             summary = bridge._summary(report, container, digest)
             gid = summary["genesis_id"]
