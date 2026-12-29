@@ -27,14 +27,20 @@ Source 0.10.1 adds opt-in `RepresentationStore` custody and shared
 `MaterialTerms`. Exact artifact bytes, immutable records, current uses and
 return lineage are admitted together. See [Representation custody](../../docs/representation-custody.md).
 
-Source 0.12.0 (`[source]` `[unit-tested]`) vendors `auditum` `0.1.0` offline
-under `vendor/` and adds:
+Source 0.13.0 (`[source]` `[unit-tested]`) vendors `auditum` `0.3.0`
+(`v1.0-draft3`) offline under `vendor/` and adds:
 - `akousma.auditum_bridge`: lossless bidirectional `akousma_to_auditum()` /
   `auditum_to_akousma()` for the opt-in `org.sonicfieldlabs.akousma/1` profile
   (isolating `location`, `_private_answers`, and local URIs into Merkle-isolated
-  `disclosures/`, offloading large DSP arrays to `features/sha256/`, and keeping
-  covenants strictly `content_included: false`) plus neutral
-  `auditum_summary_for_index()` for external Tier 0 `.auditum` files.
+  `disclosures/`, offloading large DSP arrays to `features/sha256/`, emitting
+  `representation_class: "embedding"` and `reconstructability: "non_invertible_summary"`
+  for 1D float32 embeddings, mapping `mode_frame` and `tier.category` where
+  structurally known, enforcing fail-closed `auditum.policy/1` and the 5-state
+  reconstructability gate on non-local export, and keeping covenants strictly
+  `content_included: false`) plus neutral `auditum_summary_for_index()` (with
+  `policy_status`, `policy_violations`, `source_genesis_ids`, `mode_frames`,
+  `tier_categories`, and `reconstructability_states`) for external Tier 0
+  `.auditum` files.
 - `AkousmataStore` append-only `record_overlays` (`append_overlay`,
   `list_overlays`, `effective_record`) that never mutate stored `akousmata.record`
   JSON or SHA-256 digests, and unified `.auditum` indexing (`put_auditum`,
