@@ -249,6 +249,37 @@ def test_policy_ref_fail_closed_and_policy_conformance_enforcement(tmp_path: Pat
         auditum_summary_for_index(ok_path, policies=[deny_policy])
 
 
+def test_verified_auditum_reports_current_policy_without_reindexing(tmp_path: Path) -> None:
+    digest = hashlib.sha256(b"current-policy-source").hexdigest()
+    policy = _make_policy_doc(
+        policy_id="studio-policy/1",
+        source_sha256=digest,
+        constraints={"listening_modes": {"allow": ["voice-speech"]}},
+    )
+    rec = akousma.new_akousma(
+        audio={"asset_id": "current_policy", "duration_seconds": 1.0},
+        originating_app="oida",
+        summary="Policy-governed clip",
+        listening={"oida.mode": {"summary": "mode", "payload": {"listening_mode": "voice-speech"}}},
+        covenant=akousma.covenant("studio-policy/1", sha256_hex=digest),
+    )
+    archive = tmp_path / "current.auditum"
+    akousma_to_auditum(rec, output_path=archive, target_projection="full", policies=[policy])
+    with AkousmataStore(tmp_path / "store") as store:
+        indexed = store.put_auditum(archive)
+        gid = indexed["genesis_id"]
+        assert indexed["policy_status"] == "unverified_external_policy"
+        verified = store.verified_auditum(gid, policies=[policy])[0]
+        assert verified["policy_status"] == "conformant"
+        assert verified["policy_violations"] == []
+        assert store.get_auditum(gid) == indexed
+
+        # A previous match does not establish conformance for later readers.
+        assert store.put_auditum(archive, policies=[policy])["policy_status"] == "conformant"
+        assert store.verified_auditum(gid, policies=[])[0]["policy_status"] == "unverified_external_policy"
+        assert store.verified_auditum(gid)[0]["policy_status"] == "unverified_external_policy"
+
+
 def test_reconstructability_gate_blocks_release_and_forgetting_cascades(tmp_path: Path) -> None:
     wav = _make_wav_bytes()
     wav_sha = hashlib.sha256(wav).hexdigest()
@@ -543,4 +574,3 @@ def test_pruned_feature_sha256_preserved_in_summary_and_store_registry(tmp_path:
 
         store.put_auditum(packed, approved_pruning=[approval])
         assert store._auditum_tombstone_registry()[gid]["pruned_feature_sha256"] == [stft_sha]
-

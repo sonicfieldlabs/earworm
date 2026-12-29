@@ -2971,6 +2971,18 @@ def auditum_summary_for_index(
     return _summary(report, container, archive_sha256)
 
 
+def _policy_summary(report):
+    pol = getattr(report, "policy_conformance", None) or {}
+    return {
+        "policy_status": str(pol.get("status") or "none"),
+        "policy_violations": [
+            {k: v[k] for k in ("code", "policy_id", "rule", "layer_id") if k in v}
+            for v in (pol.get("violations") or ())
+            if isinstance(v, dict)
+        ],
+    }
+
+
 def _summary(report, container, archive_sha256):
     manifest = container.manifest
     layers, disclosures = _extract_layers_and_disclosures(container)
@@ -3043,13 +3055,6 @@ def _summary(report, container, archive_sha256):
                 "reason": str(layer.get("reason") or ""),
             })
 
-    pol = getattr(report, "policy_conformance", None) or {}
-    policy_violations = [
-        {k: v[k] for k in ("code", "policy_id", "rule", "layer_id") if k in v}
-        for v in (pol.get("violations") or ())
-        if isinstance(v, dict)
-    ]
-
     subject = (
         str(genesis_layer.get("subject"))
         if isinstance(genesis_layer, dict) and isinstance(genesis_layer.get("subject"), str)
@@ -3083,8 +3088,7 @@ def _summary(report, container, archive_sha256):
         "signatures_verified": report.signatures_verified,
         "disclosures_count": len(disclosures),
         "archive_sha256": archive_sha256,
-        "policy_status": str(pol.get("status") or "none"),
-        "policy_violations": policy_violations,
+        **_policy_summary(report),
         "source_genesis_ids": sorted(source_genesis_ids),
         "mode_frames": mode_frames,
         "tier_categories": sorted(tier_categories),

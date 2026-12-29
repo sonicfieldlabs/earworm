@@ -447,7 +447,8 @@ class ArchiveStore:
         layers, disclosures = bridge._extract_layers_and_disclosures(container)
         if self.get_auditum(genesis_id) != summary:
             raise KeyError("Archive changed while being read")
-        return summary, path, container, layers, disclosures
+        # Policy conformance belongs to this verification, independent of the index.
+        return {**summary, **bridge._policy_summary(report)}, path, container, layers, disclosures
 
     def _remember_overlay_base(self, record):
         rid = record["akousma_id"]
