@@ -117,7 +117,8 @@ def test_audio_bearing_roundtrip_with_embedded_aligned_wav(tmp_path: Path) -> No
 def test_canonical_earworm_fixtures_roundtrip_losslessly(fixture_rel: str, projection: str, tmp_path: Path) -> None:
     rec = _load_earworm_fixture(fixture_rel)
     out = tmp_path / (Path(fixture_rel).stem + ".auditum")
-    akousma_to_auditum(rec, output_path=out, target_projection=projection)
+    ctx = {"allow_unverified_external_policy": True} if projection != "full" and rec.get("covenant") else None
+    akousma_to_auditum(rec, output_path=out, target_projection=projection, export_context=ctx)
     rep = auditum.verify(out)
     assert rep.ok, f"{fixture_rel}: {rep.errors}"
 

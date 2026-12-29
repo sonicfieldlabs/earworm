@@ -45,8 +45,14 @@ def test_destination_policy_and_recursive_isolation(tmp_path):
         "hearing_evidence": {"confirmed": False}, "notes": "secret-notes", "place": "secret-place"}}}
     for projection in ("redacted", "absent", "thin"):
         out = tmp_path / f"{projection}.auditum"
-        bridge.akousma_to_auditum(r, output_path=out, target_projection=projection,
-                                  strip_audiences=["other"], external_resolvers=["cas:sha256:" + "a"*64])
+        bridge.akousma_to_auditum(
+            r,
+            output_path=out,
+            target_projection=projection,
+            strip_audiences=["other"],
+            external_resolvers=["cas:sha256:" + "a"*64],
+            export_context={"allow_unverified_external_policy": True},
+        )
         c = auditum.load_container(out)
         assert not any(k.startswith(("disclosures/", "features/")) for k in c.payloads)
         data = b"".join(c.payloads.values())
@@ -366,8 +372,14 @@ def test_small_features_require_destination_approval(tmp_path, fixture):
     r.setdefault("extensions", {})["analysis"] = {"similarityVector": [0.85741, 0.0613]}
     for projection in ("redacted", "absent"):
         out = tmp_path / (projection + ".auditum")
-        bridge.akousma_to_auditum(r, output_path=out, include_audio=False, offload_features=False,
-                                  target_projection=projection)
+        bridge.akousma_to_auditum(
+            r,
+            output_path=out,
+            include_audio=False,
+            offload_features=False,
+            target_projection=projection,
+            export_context={"allow_unverified_external_policy": True},
+        )
         c = auditum.load_container(out)
         assert not any(path.startswith("features/") for path in c.payloads)
         assert b"0.85741" not in b"".join(c.payloads.values())
@@ -376,8 +388,12 @@ def test_small_features_require_destination_approval(tmp_path, fixture):
     assert bridge.auditum_to_akousma(full, verify_legacy_digest=True) == r
     digest = hashlib.sha256(b"[0.85741,0.0613]").hexdigest()
     approved = tmp_path / "approved.auditum"
-    bridge.akousma_to_auditum(r, output_path=approved, target_projection="redacted",
-                              export_context={"approved_feature": [digest]})
+    bridge.akousma_to_auditum(
+        r,
+        output_path=approved,
+        target_projection="redacted",
+        export_context={"approved_feature": [digest], "allow_unverified_external_policy": True},
+    )
     assert auditum.load_container(approved).payloads[f"features/sha256/{digest}.json"] == b"[0.85741,0.0613]"
 
 
@@ -485,8 +501,14 @@ def test_vectors_in_open_record_fields_are_never_inline(tmp_path, fixture):
         store.append_overlay(rid, kind="annotation", payload={"data": ["custom", [0.912381, 0.312382]]})
         for projection in ("redacted", "absent", "thin"):
             out = tmp_path / (projection + ".auditum")
-            store.export_record_as_auditum(rid, out, target_projection=projection, offload_features=False,
-                                            external_resolvers=["cas:" + record["audio"]["content_hash"]])
+            store.export_record_as_auditum(
+                rid,
+                out,
+                target_projection=projection,
+                offload_features=False,
+                external_resolvers=["cas:" + record["audio"]["content_hash"]],
+                export_context={"allow_unverified_external_policy": True},
+            )
             container = auditum.load_container(out)
             assert not any(k.startswith(("features/", "disclosures/")) for k in container.payloads)
             contents = b"".join(container.payloads.values())
@@ -501,8 +523,13 @@ def test_vectors_in_open_record_fields_are_never_inline(tmp_path, fixture):
         assert bridge.auditum_extract_overlays(full) == store.list_overlays(rid)
         digest = hashlib.sha256(b"[0.912371,0.312372]").hexdigest()
         approved = tmp_path / "approved.auditum"
-        store.export_record_as_auditum(rid, approved, target_projection="redacted",
-                                       approved_features=[digest])
+        store.export_record_as_auditum(
+            rid,
+            approved,
+            target_projection="redacted",
+            approved_features=[digest],
+            export_context={"allow_unverified_external_policy": True},
+        )
         container = auditum.load_container(approved)
         assert [p for p in container.payloads if p.startswith("features/")] == [f"features/sha256/{digest}.json"]
         assert all(b"0.9123" not in v for k, v in container.payloads.items() if not k.startswith("features/"))

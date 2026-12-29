@@ -483,6 +483,57 @@ _VALID_REPRESENTATION_FORMS = frozenset({
 })
 _VALID_BINDING_BASES = frozenset({"verified", "unknown"})
 _VALID_TELEMETRY_STATUSES = frozenset({"complete", "abstained", "failed", "cancelled"})
+_VALID_MODE_FAMILIES = frozenset({
+    "perceptual_morphological",
+    "signal_material_machine",
+    "semantic_vocal_symbolic",
+    "ecological_mediated_lineage",
+    "critical_evidentiary_sovereign",
+})
+_VALID_MODE_ROLES = frozenset({
+    "solo", "primary", "secondary", "corrective", "comparative", "archival", "governance", "other",
+})
+_VALID_CAUSAL_SITUATIONS = frozenset({
+    "visualized_identified", "acousmatic_contextual", "acousmatic_unidentified", "causal_vagueness",
+})
+_VALID_TIER_CATEGORIES = frozenset({
+    "signal_measurement",
+    "spectral_morphology",
+    "temporal_rhythm",
+    "pitch_harmony",
+    "source_causality",
+    "voice_speech",
+    "spatial_field",
+    "affect_embodiment",
+    "mediation_apparatus",
+    "ecology_context",
+    "semantic_symbolic",
+    "aesthetic_evaluation",
+    "memory_lineage",
+    "governance_absence",
+    "undetermined_limits",
+    "other",
+})
+_AKOUO_MODE_TO_FAMILY: dict[str, str] = {
+    "acoulogical-object": "perceptual_morphological",
+    "musical-aesthetic": "perceptual_morphological",
+    "embodied-affective": "perceptual_morphological",
+    "audiovisual-scenic": "perceptual_morphological",
+    "signal-inspection": "signal_material_machine",
+    "material-event": "signal_material_machine",
+    "agent-native": "signal_material_machine",
+    "voice-speech": "semantic_vocal_symbolic",
+    "symbolic-fictional": "semantic_vocal_symbolic",
+    "ecological-posthuman": "ecological_mediated_lineage",
+    "transductive-media": "ecological_mediated_lineage",
+    "memory-lineage": "ecological_mediated_lineage",
+    "forensic-archival": "critical_evidentiary_sovereign",
+    "critical-political": "critical_evidentiary_sovereign",
+    "accessibility-normative": "critical_evidentiary_sovereign",
+    "corpus": "critical_evidentiary_sovereign",
+    "sovereign": "critical_evidentiary_sovereign",
+}
+_SHA256_REF_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _MAX_SAFE_INT = 9007199254740991
 
 
@@ -946,6 +997,9 @@ def _collect_standard_embeddings(
                     space,
                     reidentification_risk="medium",
                 )
+                ref["representation_class"] = "embedding"
+                ref["reconstructability"] = "non_invertible_summary"
+                auditum.validate_feature_reconstructability(ref)
             except Exception:
                 continue
             if has_inline_audio_payload(ref):
@@ -1016,7 +1070,7 @@ def _enrich_observation_metadata(
     *,
     strict_namespace: bool = False,
 ) -> None:
-    """Propagate model-native listening metadata into Core v1.0-draft2 observation fields.
+    """Propagate model-native listening metadata into Core v1.0-draft3 observation fields.
 
     Reads ONLY the sanitized/filtered record and validates every optional enrichment against
     its exact Core schema contract, gracefully omitting unsupported or malformed optional fields.
@@ -1053,6 +1107,58 @@ def _enrich_observation_metadata(
             mode = payload.get("listening_mode") or payload.get("akouo_mode") or payload.get("mode")
             if isinstance(mode, str) and mode.strip():
                 _attach_valid_observation_fields(obs_layer, {"listening_mode": mode.strip()[:128]})
+
+        if "mode_frame" not in obs_layer:
+            raw_mf = payload.get("mode_frame")
+            raw_om = payload.get("orientation_mode")
+            mf_out: dict[str, Any] = {}
+            if isinstance(raw_mf, dict):
+                fam = raw_mf.get("family")
+                if isinstance(fam, str) and fam in _VALID_MODE_FAMILIES:
+                    mf_out["family"] = fam
+                    if isinstance(raw_mf.get("mode_id"), str) and raw_mf["mode_id"].strip():
+                        mf_out["mode_id"] = raw_mf["mode_id"].strip()[:128]
+                    if isinstance(raw_mf.get("submodes"), list):
+                        subs = []
+                        for sm in raw_mf["submodes"]:
+                            if isinstance(sm, str) and sm.strip():
+                                s_clean = sm.strip()[:128]
+                                if s_clean not in subs:
+                                    subs.append(s_clean)
+                        if subs:
+                            mf_out["submodes"] = subs
+                    role = raw_mf.get("role")
+                    if isinstance(role, str) and role in _VALID_MODE_ROLES:
+                        mf_out["role"] = role
+                    cs = raw_mf.get("causal_situation")
+                    if isinstance(cs, str) and cs in _VALID_CAUSAL_SITUATIONS:
+                        mf_out["causal_situation"] = cs
+                    for opt_str, lim in (("tradition", 256), ("skill_ref", 256)):
+                        val = raw_mf.get(opt_str)
+                        if isinstance(val, str) and val.strip():
+                            mf_out[opt_str] = val.strip()[:lim]
+            elif isinstance(raw_om, dict):
+                fam = raw_om.get("family")
+                if isinstance(fam, str) and fam in _VALID_MODE_FAMILIES:
+                    mf_out["family"] = fam
+                    if isinstance(raw_om.get("mode_id"), str) and raw_om["mode_id"].strip():
+                        mf_out["mode_id"] = raw_om["mode_id"].strip()[:128]
+                    role = raw_om.get("role")
+                    if isinstance(role, str) and role in _VALID_MODE_ROLES:
+                        mf_out["role"] = role
+            else:
+                mode_candidate = (
+                    raw_om
+                    if isinstance(raw_om, str) and raw_om.strip()
+                    else (payload.get("listening_mode") or payload.get("akouo_mode") or payload.get("mode"))
+                )
+                if isinstance(mode_candidate, str) and mode_candidate.strip():
+                    mode_key = mode_candidate.strip().lower().replace("_", "-")
+                    mapped_family = _AKOUO_MODE_TO_FAMILY.get(mode_key)
+                    if mapped_family is not None:
+                        mf_out = {"family": mapped_family, "mode_id": mode_candidate.strip()[:128]}
+            if mf_out:
+                _attach_valid_observation_fields(obs_layer, {"mode_frame": mf_out})
 
         if "orientation_sha256" not in obs_layer:
             lprof = payload.get("listening_profile") if isinstance(payload.get("listening_profile"), dict) else {}
@@ -1285,7 +1391,22 @@ def _extract_observation_tiers(
             summary = entry.get("summary")
             if isinstance(summary, str) and summary.strip():
                 events.append({"label": summary.strip()[:1024], "basis": "observed"})
-        tiers.append({"name": str(ns)[:128], "events": events})
+        tier_obj: dict[str, Any] = {"name": str(ns)[:128], "events": events}
+        raw_cat = (
+            payload.get("tier_category")
+            if isinstance(payload, dict) and "tier_category" in payload
+            else (payload.get("category") if isinstance(payload, dict) else None)
+        )
+        if isinstance(raw_cat, str) and raw_cat in _VALID_TIER_CATEGORIES:
+            tier_obj["category"] = raw_cat
+        if isinstance(payload, dict):
+            submode = payload.get("submode")
+            if isinstance(submode, str) and submode.strip():
+                tier_obj["submode"] = submode.strip()[:128]
+            fref_sha = _clean_sha256(payload.get("feature_ref_sha256"))
+            if fref_sha:
+                tier_obj["feature_ref_sha256"] = fref_sha
+        tiers.append(tier_obj)
     return tiers
 
 
@@ -1541,6 +1662,7 @@ def akousma_to_auditum(
     overwrite: bool = False,
     signing_private_key: bytes | None = None,
     signer_label: str | None = None,
+    policies: list[Any] | None = None,
 ) -> Path | bytes:
     """Convert an akousma record (v1.0-v1.9) into a verified auditum/1 archive or .auditum.d/ bundle.
 
@@ -2433,6 +2555,8 @@ def akousma_to_auditum(
         if nonlocal_export:
             # Only authoring inputs supplied by the local host can approve
             # freshly minted releases. Never authorize an imported declaration.
+            if policies is not None and "policies" in (export_context or {}):
+                raise ValueError("Supply a single policies list")
             context = {
                 "destination_audience": media_release_audience or "public",
                 "evaluation_time": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -2443,18 +2567,28 @@ def akousma_to_auditum(
                                       if m["status"] == "external" and external_resolvers],
                 **(export_context or {}),
             }
+            if policies is not None:
+                context["policies"] = list(policies)
+            effective_policies = context.get("policies")
             projected = Path(tmp_str) / "projected.auditum.d"
             auditum.project(
                 work_dir, projected, target_projection=target_projection, authority=gov_authority,
                 strip_audiences=sorted({"owner_local", *(strip_audiences or [])}),
+                strip_unreleased_media=True,
+                policies=effective_policies,
                 context=context, created_at=created_at, signing_private_key=signing_private_key,
                 signer_label=signer_label, include_markdown=include_markdown,
             )
             work_dir = projected
-            auditum.authorize_export(work_dir, context)
+            auditum.authorize_export(work_dir, context, policies=effective_policies)
 
         # 11. Verify fail-closed before emitting bytes or writing output
-        report = auditum.verify(work_dir, verify_signatures=bool(signing_private_key))
+        verify_policies = (export_context or {}).get("policies") if policies is None else policies
+        report = auditum.verify(
+            work_dir,
+            verify_signatures=bool(signing_private_key),
+            policies=verify_policies,
+        )
         report.raise_if_invalid()
         if not include_audio:
             final_container = load_container(work_dir, limits=ARCHIVE_LIMITS)
@@ -2503,7 +2637,15 @@ def read_archive_bytes(source: Path | str | bytes) -> tuple[bytes, str]:
     return b"".join(chunks), digest.hexdigest()
 
 
-def _open_container_any(source, *, verify_signatures=False, registry=None, approved_pruning=(), packed=None):
+def _open_container_any(
+    source,
+    *,
+    verify_signatures=False,
+    registry=None,
+    approved_pruning=(),
+    packed=None,
+    policies=None,
+):
     """Read exactly one bounded container and verify the in-memory snapshot."""
     try:
         if not isinstance(source, bytes) and Path(source).is_dir():
@@ -2517,7 +2659,7 @@ def _open_container_any(source, *, verify_signatures=False, registry=None, appro
                 container = load_container(path, limits=ARCHIVE_LIMITS)
         report = auditum.verify_container(
             container, verify_signatures=verify_signatures, registry=registry,
-            approved_pruning=approved_pruning, limits=ARCHIVE_LIMITS,
+            approved_pruning=approved_pruning, policies=policies, limits=ARCHIVE_LIMITS,
         )
         report.raise_if_invalid()
     except auditum.AuditumError as exc:
@@ -2525,10 +2667,13 @@ def _open_container_any(source, *, verify_signatures=False, registry=None, appro
     return report, container, digest
 
 
-def auditum_public_evidence(source, *, verify_signatures=False) -> dict[str, Any]:
+def auditum_public_evidence(source, *, verify_signatures=False, policies=None) -> dict[str, Any]:
     """Verified structural evidence only. Excludes arbitrary prose, payloads and identities."""
-    report, container, digest = _open_container_any(source, verify_signatures=verify_signatures)
+    report, container, digest = _open_container_any(
+        source, verify_signatures=verify_signatures, policies=policies
+    )
     layers, _ = _extract_layers_and_disclosures(container)
+    pol = getattr(report, "policy_conformance", None) or {}
     return {
         "genesis_id": container.manifest["genesis_id"], "archive_sha256": digest,
         "projection": container.manifest["projection"], "pruning": report.pruning,
@@ -2536,6 +2681,12 @@ def auditum_public_evidence(source, *, verify_signatures=False) -> dict[str, Any
         "layers": [{"layer_id": lid, "kind": layer["kind"], "parent_ids": layer["parent_ids"]}
                    for lid, layer in sorted(layers.items())],
         "media_statuses": [entry["status"] for entry in container.manifest["media"]],
+        "policy_conformance": {
+            "status": str(pol.get("status") or "none"),
+            "policy_count": int(pol.get("policy_count") or 0),
+            "violation_count": len(pol.get("violations") or ()),
+            "unverified_external_count": len(pol.get("unverified_external_policies") or ()),
+        },
     }
 
 
@@ -2622,12 +2773,14 @@ def auditum_extract_overlays(
     *,
     verify_signatures: bool = False,
     registry: dict[str, Any] | None = None,
+    policies: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify an Auditum Record and return its akousma overlays, rehydrating any present disclosures."""
     _report, container, _archive_sha = _open_container_any(
         source,
         verify_signatures=verify_signatures,
         registry=registry,
+        policies=policies,
     )
     layers, disclosures = _extract_layers_and_disclosures(container)
     return _extract_overlays_from_layers(layers, disclosures)
@@ -2640,6 +2793,7 @@ def auditum_to_akousma(
     verify_legacy_digest: bool = False,
     apply_overlays: bool = False,
     registry: dict[str, Any] | None = None,
+    policies: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Verify an Auditum Record and reconstruct its canonical akousma dict losslessly.
 
@@ -2650,6 +2804,7 @@ def auditum_to_akousma(
         source,
         verify_signatures=verify_signatures,
         registry=registry,
+        policies=policies,
     )
     record = _decode_akousma(container, verify_legacy_digest=verify_legacy_digest, apply_overlays=apply_overlays)
     # Exact archival reconstruction is for digest comparison only. A normal
@@ -2804,14 +2959,28 @@ def auditum_summary_for_index(
     *,
     verify_signatures: bool = False,
     registry: dict[str, Any] | None = None,
+    policies: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Verify and summarize any Auditum Record (Tier 0 external OR SFL-profiled) for store indexing."""
     report, container, archive_sha256 = _open_container_any(
         source,
         verify_signatures=verify_signatures,
         registry=registry,
+        policies=policies,
     )
     return _summary(report, container, archive_sha256)
+
+
+def _policy_summary(report):
+    pol = getattr(report, "policy_conformance", None) or {}
+    return {
+        "policy_status": str(pol.get("status") or "none"),
+        "policy_violations": [
+            {k: v[k] for k in ("code", "policy_id", "rule", "layer_id") if k in v}
+            for v in (pol.get("violations") or ())
+            if isinstance(v, dict)
+        ],
+    }
 
 
 def _summary(report, container, archive_sha256):
@@ -2840,6 +3009,10 @@ def _summary(report, container, archive_sha256):
         for m in (manifest.get("media") or [])
     )
     forgetting_tombstones: list[dict[str, Any]] = []
+    source_genesis_ids: set[str] = set()
+    mode_frames: list[dict[str, Any]] = []
+    tier_categories: set[str] = set()
+    reconstructability_states: set[str] = set()
     earliest_created_at: str | None = None
 
     for lid, layer in sorted(layers.items()):
@@ -2853,10 +3026,22 @@ def _summary(report, container, archive_sha256):
             listener = layer.get("listener")
             if isinstance(listener, dict) and isinstance(listener.get("type"), str):
                 listener_kinds_set.add(listener["type"])
+            if isinstance(layer.get("mode_frame"), dict):
+                mode_frames.append(deepcopy(layer["mode_frame"]))
+            for tier in layer.get("tiers") or []:
+                if isinstance(tier, dict) and isinstance(tier.get("category"), str):
+                    tier_categories.add(tier["category"])
+            for fref in layer.get("feature_refs") or []:
+                if isinstance(fref, dict):
+                    reconstructability_states.add(auditum.effective_reconstructability(fref))
+        elif kind == "derivation":
+            for sgid in layer.get("source_genesis_ids") or []:
+                if isinstance(sgid, str) and _SHA256_REF_RE.fullmatch(sgid):
+                    source_genesis_ids.add(sgid)
         elif kind == "dispute":
             has_disputes = True
         elif kind == "governance":
-            if layer.get("subtype") == "refusal" or layer.get("withheld") or layer.get("absences"):
+            if layer.get("subtype") in ("refusal", "route_decision") or layer.get("withheld") or layer.get("absences"):
                 has_absences = True
         elif kind == "forgetting":
             has_absences = True
@@ -2865,6 +3050,7 @@ def _summary(report, container, archive_sha256):
                 "pruned_layer_ids": list(layer.get("pruned_layer_ids") or []),
                 "pruned_media_sha256": list(layer.get("pruned_media_sha256") or []),
                 "pruned_disclosure_ids": list(layer.get("pruned_disclosure_ids") or []),
+                "pruned_feature_sha256": list(layer.get("pruned_feature_sha256") or []),
                 "authority": str(layer.get("authority") or ""),
                 "reason": str(layer.get("reason") or ""),
             })
@@ -2902,6 +3088,11 @@ def _summary(report, container, archive_sha256):
         "signatures_verified": report.signatures_verified,
         "disclosures_count": len(disclosures),
         "archive_sha256": archive_sha256,
+        **_policy_summary(report),
+        "source_genesis_ids": sorted(source_genesis_ids),
+        "mode_frames": mode_frames,
+        "tier_categories": sorted(tier_categories),
+        "reconstructability_states": sorted(reconstructability_states),
     }
 
 
